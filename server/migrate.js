@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import pool from './db.js';
 import { TOPPING_PRICES, SPECIALTY_PIZZAS } from './seedOptions.js';
+import { MENU_PHOTOS, MENU_PHOTO_BASE } from './menuPhotos.js';
 
 // Postgres migrations. database/schema.sql is idempotent and holds the whole
 // schema; one-time data changes run below and are recorded in
@@ -65,6 +66,19 @@ async function run() {
           [id, group.id, id]
         );
       }
+    });
+
+    // Menu photos. Only fills items with no image, so manager edits stay.
+    await once('menu-photos-1', async () => {
+      let changed = 0;
+      for (const [name, file] of Object.entries(MENU_PHOTOS)) {
+        const [res] = await conn.query(
+          "UPDATE menu_item SET image_url = ? WHERE name = ? AND (image_url IS NULL OR image_url = '')",
+          [MENU_PHOTO_BASE + file, name]
+        );
+        changed += res.affectedRows;
+      }
+      if (!changed) return false;
     });
 
     console.log('✔  Migration complete');
