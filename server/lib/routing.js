@@ -37,7 +37,27 @@ export function sliceToFirstStop(geometry, wayPointIndexes) {
   return geometry.slice(wayPointIndexes[0], wayPointIndexes[1] + 1);
 }
 
+// Driving distance in km from the first segment of an ORS response.
+export function parseOrsDistanceKm(body) {
+  const metres = body?.features?.[0]?.properties?.segments?.[0]?.distance;
+  if (typeof metres !== 'number' || !Number.isFinite(metres) || metres < 0) return null;
+  return metres / 1000;
+}
+
 export async function getRoute(points, { now = Date.now() } = {}) {
+  const body = await requestOrs(points, now);
+  if (!body) return null;
+  const parsed = parseOrsResponse(body, points.length - 1);
+  if (!parsed) console.warn('ORS response was malformed — using straight-line ETAs');
+  return parsed;
+}
+
+export async function getDrivingKm(from, to, { now = Date.now() } = {}) {
+  const body = await requestOrs([from, to], now);
+  return body ? parseOrsDistanceKm(body) : null;
+}
+
+async function requestOrs(points, now) {
   const key = process.env.ORS_API_KEY;
   if (!key || points.length < 2 || now < backoffUntil) return null;
 
@@ -63,9 +83,7 @@ export async function getRoute(points, { now = Date.now() } = {}) {
       console.warn(`ORS request failed: HTTP ${res.status}`);
       return null;
     }
-    const parsed = parseOrsResponse(await res.json(), points.length - 1);
-    if (!parsed) console.warn('ORS response was malformed — using straight-line ETAs');
-    return parsed;
+    return await res.json();
   } catch (err) {
     console.warn('ORS request failed:', err.message);
     return null;

@@ -1,5 +1,5 @@
 <script setup>
-import { inject, ref, reactive, computed, onMounted, nextTick } from 'vue';
+import { inject, ref, reactive, computed, onMounted, nextTick, watch } from 'vue';
 import { lineSignature } from '../../../shared/menuOptions.js';
 import { useCartStore } from '../../store/useCartStore.js';
 import { useAuthStore } from '../../store/useAuthStore.js';
@@ -64,6 +64,42 @@ function switchToPickup() {
 }
 
 const hasPin = computed(() => geoLat.value != null && geoLng.value != null);
+
+// ── Delivery fee preview ─────────────────────────────────────────────────────
+// The server prices the fee again when the order is placed.
+const quote        = ref(null);   // { km, fee, source }
+const quoteLoading = ref(false);
+let quoteSeq = 0;
+
+async function loadQuote() {
+  const seq = ++quoteSeq;
+  quote.value = null;
+  if (orderType.value !== 'delivery' || !hasPin.value) return;
+  quoteLoading.value = true;
+  try {
+    const token = await auth.getToken();
+    const base  = import.meta.env.VITE_API_URL || '';
+    const res = await fetch(`${base}/api/orders/delivery-quote`, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ lat: geoLat.value, lng: geoLng.value }),
+    });
+    if (!res.ok) throw new Error(res.statusText);
+    const data = await res.json();
+    if (seq === quoteSeq) quote.value = data;
+  } catch {
+    if (seq === quoteSeq) quote.value = null;
+  } finally {
+    if (seq === quoteSeq) quoteLoading.value = false;
+  }
+}
+
+watch([orderType, geoLat, geoLng], loadQuote);
+
+const isDelivery = computed(() => orderType.value === 'delivery');
+const orderTotal = computed(() =>
+  cart.total.value + (isDelivery.value && quote.value ? quote.value.fee : 0)
+);
 
 // ── Chip selection ───────────────────────────────────────────────────────────
 function selectOrderType(type) {
@@ -357,9 +393,25 @@ onMounted(async () => {
             </li>
           </ul>
 
+          <template v-if="isDelivery">
+            <div class="co-subline">
+              <span>Subtotal</span>
+              <span>{{ formatPrice(cart.total.value) }}</span>
+            </div>
+            <div class="co-subline">
+              <span>
+                Delivery fee
+                <span v-if="quote && quote.km != null" class="co-subline__note">({{ quote.km.toFixed(1) }} km)</span>
+              </span>
+              <span v-if="quote">{{ formatPrice(quote.fee) }}</span>
+              <span v-else-if="quoteLoading" class="co-subline__note">Calculating…</span>
+              <span v-else class="co-subline__note">{{ hasPin ? 'Added at order' : 'Needs your location' }}</span>
+            </div>
+          </template>
+
           <div class="co-total">
             <span class="co-total__label">Total</span>
-            <span class="co-total__amount">{{ formatPrice(cart.total.value) }}</span>
+            <span class="co-total__amount">{{ formatPrice(orderTotal) }}</span>
           </div>
         </div>
 
@@ -678,6 +730,18 @@ onMounted(async () => {
   font-size: var(--text-h2);
   font-weight: var(--weight-semibold);
   color: var(--ink);
+}
+
+.co-subline {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.co-subline__note {
+  color: var(--ink-subtle);
 }
 
 /* ─── EMPTY NOTE ──────────────────────────────────── */

@@ -279,6 +279,7 @@ onUnmounted(() => {
         <p class="order-tracker__items">{{ itemsSummary(order.items) }}</p>
         <div class="order-tracker__meta">
           <span class="order-tracker__total">${{ Number(order.total).toFixed(2) }}</span>
+          <span v-if="order.deliveryFee > 0" class="order-tracker__time">incl. ${{ Number(order.deliveryFee).toFixed(2) }} delivery</span>
           <span class="order-tracker__sep" aria-hidden="true">·</span>
           <span class="order-tracker__time">{{ formatTimestamp(order.createdAt) }}</span>
         </div>
