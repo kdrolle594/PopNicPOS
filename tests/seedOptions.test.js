@@ -31,18 +31,16 @@ describe('planAttachments', () => {
 });
 
 describe('new items and extras', () => {
-  it('attaches Protein and Extras to the Mexican items and Extras to the grill plate and burger', () => {
+  it('attaches Protein and Extras to the Mexican items and Extras to the grill plate', () => {
     const items = [
       { id: 10, name: 'Quesadilla' },
       { id: 11, name: 'Nachos' },
       { id: 12, name: 'Grill Chicken Plate' },
-      { id: 13, name: 'Cheeseburger' },
     ];
     expect(planAttachments(items, new Set())).toEqual([
       { menuItemId: 10, groups: ['Protein', 'Extras'] },
       { menuItemId: 11, groups: ['Protein', 'Extras'] },
       { menuItemId: 12, groups: ['Extras'] },
-      { menuItemId: 13, groups: ['Extras'] },
     ]);
   });
 

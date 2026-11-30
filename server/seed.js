@@ -41,10 +41,6 @@ const INVENTORY_ITEMS = [
 
 const MENU_ITEMS = [
   { name: 'Pizza', category: 'Pizza', price: 14.99, cost: 5.25, pointsValue: 70 },
-  { name: 'Caesar Salad', category: 'Salads', price: 8.99, cost: 3.0, pointsValue: 45 },
-  { name: 'Cheeseburger', category: 'Burgers', price: 11.99, cost: 4.75, pointsValue: 55 },
-  { name: 'Pasta Carbonara', category: 'Pasta', price: 13.99, cost: 4.25, pointsValue: 65 },
-  { name: 'Grilled Salmon', category: 'Seafood', price: 18.99, cost: 8.5, pointsValue: 95 },
   { name: 'Soda', category: 'Beverages', price: 1.0, cost: 0.75, pointsValue: 15 },
   { name: 'Coffee', category: 'Beverages', price: 3.49, cost: 0.5, pointsValue: 18 },
   { name: 'Tiramisu', category: 'Desserts', price: 6.99, cost: 2.25, pointsValue: 35 },
@@ -61,30 +57,6 @@ const RECIPES = {
     { inventoryName: 'Mozzarella Cheese', quantity: 0.25 },
     { inventoryName: 'Tomato Sauce', quantity: 0.2 },
     { inventoryName: 'Flour', quantity: 0.3 },
-  ],
-  'Caesar Salad': [
-    { inventoryName: 'Lettuce', quantity: 0.5 },
-    { inventoryName: 'Parmesan Cheese', quantity: 0.05 },
-    { inventoryName: 'Croutons', quantity: 0.1 },
-    { inventoryName: 'Caesar Dressing', quantity: 0.08 },
-  ],
-  Cheeseburger: [
-    { inventoryName: 'Ground Beef', quantity: 0.35 },
-    { inventoryName: 'Burger Buns', quantity: 1 },
-    { inventoryName: 'Cheddar Cheese', quantity: 0.1 },
-    { inventoryName: 'Lettuce', quantity: 0.1 },
-  ],
-  'Pasta Carbonara': [
-    { inventoryName: 'Pasta', quantity: 0.3 },
-    { inventoryName: 'Eggs', quantity: 2 },
-    { inventoryName: 'Parmesan Cheese', quantity: 0.06 },
-    { inventoryName: 'Bacon', quantity: 0.15 },
-  ],
-  'Grilled Salmon': [
-    { inventoryName: 'Salmon Fillet', quantity: 0.5 },
-    { inventoryName: 'Lemon', quantity: 0.5 },
-    { inventoryName: 'Butter', quantity: 0.05 },
-    { inventoryName: 'Asparagus', quantity: 0.25 },
   ],
   Soda: [
     { inventoryName: 'Soda Cans', quantity: 1 },

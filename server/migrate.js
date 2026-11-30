@@ -81,6 +81,14 @@ async function run() {
       if (!changed) return false;
     });
 
+    // Dropped from the menu. Past orders keep the line name (menu_item_id is
+    // set to NULL); recipe and option links are removed with the item.
+    await once('remove-salad-burger-pasta-salmon', async () => {
+      await conn.query('DELETE FROM menu_item WHERE name IN (?)', [
+        ['Caesar Salad', 'Cheeseburger', 'Pasta Carbonara', 'Grilled Salmon'],
+      ]);
+    });
+
     console.log('✔  Migration complete');
   } catch (err) {
     console.error('Migration failed:', err.message);

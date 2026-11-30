@@ -80,23 +80,23 @@ describe.skipIf(!url)('API on Postgres', () => {
 
   it('runs the dual cashier flow and credits customer points', async () => {
     const menu = (await call(null, 'GET', '/api/menu-items')).body;
-    const burger = menu.find((m) => m.name === 'Cheeseburger');
-    const extras = burger.optionGroups.find((g) => g.name === 'Extras');
+    const plate = menu.find((m) => m.name === 'Grill Chicken Plate');
+    const extras = plate.optionGroups.find((g) => g.name === 'Extras');
     const bacon = extras.choices.find((c) => c.name === 'Bacon');
 
-    // Customer order: 4 burgers with bacon = 4 * (11.99 + 1.50) = 53.96 -> 5 points.
+    // Customer order: 4 plates with bacon = 4 * (12.99 + 1.50) = 57.96 -> 5 points.
     const placed = await call(users.customer, 'POST', '/api/orders', {
       orderType: 'pickup',
-      items: [{ menuItemId: burger.id, name: 'Cheeseburger', quantity: 4, choiceIds: [bacon.id] }],
+      items: [{ menuItemId: plate.id, name: 'Grill Chicken Plate', quantity: 4, choiceIds: [bacon.id] }],
     });
     expect(placed.status).toBe(201);
-    expect(placed.body.total).toBeCloseTo(53.96);
+    expect(placed.body.total).toBeCloseTo(57.96);
     expect(placed.body.pointsEarned).toBe(5);
     expect(placed.body.orderNumber).toBeGreaterThan(0);
 
     // Cashier A sends an order unpaid; cashier B takes payment.
     const sent = await call(users.cashierA, 'POST', '/api/orders', {
-      tableNumber: 3, items: [{ menuItemId: burger.id, name: 'Cheeseburger', quantity: 1, choiceIds: [] }],
+      tableNumber: 3, items: [{ menuItemId: plate.id, name: 'Grill Chicken Plate', quantity: 1, choiceIds: [] }],
     });
     expect(sent.status).toBe(201);
     expect(sent.body.orderNumber).toBe(placed.body.orderNumber + 1);
