@@ -89,6 +89,18 @@ async function run() {
       ]);
     });
 
+    // Stock only those items used. Skips any a manager has since linked to
+    // another recipe or option choice.
+    await once('remove-unused-stock-after-menu-cut', async () => {
+      await conn.query(
+        `DELETE FROM inventory_item i
+          WHERE i.name IN (?)
+            AND NOT EXISTS (SELECT 1 FROM menu_item_inventory r WHERE r.inventory_item_id = i.id)
+            AND NOT EXISTS (SELECT 1 FROM option_choice c WHERE c.inventory_item_id = i.id)`,
+        [['Lettuce', 'Parmesan Cheese', 'Croutons', 'Caesar Dressing', 'Pasta', 'Salmon Fillet', 'Lemon', 'Asparagus']]
+      );
+    });
+
     console.log('✔  Migration complete');
   } catch (err) {
     console.error('Migration failed:', err.message);
