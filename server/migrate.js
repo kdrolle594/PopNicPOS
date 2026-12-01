@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import pool from './db.js';
 import { TOPPING_PRICES, SPECIALTY_PIZZAS } from './seedOptions.js';
+import { MENU_PHOTOS, MENU_PHOTO_BASE } from './menuPhotos.js';
 
 // Postgres migrations. database/schema.sql is idempotent and holds the whole
 // schema; one-time data changes run below and are recorded in
@@ -65,6 +66,39 @@ async function run() {
           [id, group.id, id]
         );
       }
+    });
+
+    // Menu photos. Only fills items with no image, so manager edits stay.
+    await once('menu-photos-1', async () => {
+      let changed = 0;
+      for (const [name, file] of Object.entries(MENU_PHOTOS)) {
+        const [res] = await conn.query(
+          "UPDATE menu_item SET image_url = ? WHERE name = ? AND (image_url IS NULL OR image_url = '')",
+          [MENU_PHOTO_BASE + file, name]
+        );
+        changed += res.affectedRows;
+      }
+      if (!changed) return false;
+    });
+
+    // Dropped from the menu. Past orders keep the line name (menu_item_id is
+    // set to NULL); recipe and option links are removed with the item.
+    await once('remove-salad-burger-pasta-salmon', async () => {
+      await conn.query('DELETE FROM menu_item WHERE name IN (?)', [
+        ['Caesar Salad', 'Cheeseburger', 'Pasta Carbonara', 'Grilled Salmon'],
+      ]);
+    });
+
+    // Stock only those items used. Skips any a manager has since linked to
+    // another recipe or option choice.
+    await once('remove-unused-stock-after-menu-cut', async () => {
+      await conn.query(
+        `DELETE FROM inventory_item i
+          WHERE i.name IN (?)
+            AND NOT EXISTS (SELECT 1 FROM menu_item_inventory r WHERE r.inventory_item_id = i.id)
+            AND NOT EXISTS (SELECT 1 FROM option_choice c WHERE c.inventory_item_id = i.id)`,
+        [['Lettuce', 'Parmesan Cheese', 'Croutons', 'Caesar Dressing', 'Pasta', 'Salmon Fillet', 'Lemon', 'Asparagus']]
+      );
     });
 
     console.log('✔  Migration complete');

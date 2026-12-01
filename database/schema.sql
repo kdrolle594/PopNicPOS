@@ -150,6 +150,10 @@ CREATE TABLE IF NOT EXISTS customer_order (
   updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER SEQUENCE customer_order_number_seq OWNED BY customer_order.order_number;
+
+-- Delivery fee (included in total) and the km it was priced on.
+ALTER TABLE customer_order ADD COLUMN IF NOT EXISTS delivery_fee NUMERIC(8,2) NOT NULL DEFAULT 0 CHECK (delivery_fee >= 0);
+ALTER TABLE customer_order ADD COLUMN IF NOT EXISTS delivery_km  NUMERIC(7,2);
 CREATE INDEX IF NOT EXISTS idx_customer_order_status ON customer_order (status);
 CREATE INDEX IF NOT EXISTS idx_customer_order_created_at ON customer_order (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_customer_order_customer_phone ON customer_order (customer_phone);

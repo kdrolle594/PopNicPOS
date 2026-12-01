@@ -114,7 +114,7 @@ export function planAttachments(menuItems, attachedItemIds) {
     else if (name.includes('wings')) plan.push({ menuItemId: item.id, groups: ['Wing Flavor'] });
     else if (name === 'soda') plan.push({ menuItemId: item.id, groups: ['Soda Flavor'] });
     else if (name === 'quesadilla' || name === 'nachos') plan.push({ menuItemId: item.id, groups: ['Protein', 'Extras'] });
-    else if (name === 'grill chicken plate' || name === 'cheeseburger') plan.push({ menuItemId: item.id, groups: ['Extras'] });
+    else if (name === 'grill chicken plate') plan.push({ menuItemId: item.id, groups: ['Extras'] });
   }
   return plan;
 }

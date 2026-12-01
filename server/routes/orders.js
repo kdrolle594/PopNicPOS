@@ -18,6 +18,7 @@ import { isCategoryOpen, hoursFor, DEFAULT_RESTAURANT_TZ } from '../../shared/me
 // Restaurant time zone for menu hours (breakfast). Servers usually run in UTC.
 const RESTAURANT_TZ = process.env.RESTAURANT_TZ || DEFAULT_RESTAURANT_TZ;
 import { creditLoyalty } from '../lib/loyalty.js';
+import { quoteDelivery } from '../lib/deliveryPricing.js';
 
 const router = Router();
 
@@ -87,6 +88,8 @@ router.get('/', async (req, res) => {
       orderType: order.order_type,
       status: order.status,
       total: Number(order.total),
+      deliveryFee: Number(order.delivery_fee ?? 0),
+      deliveryKm: order.delivery_km != null ? Number(order.delivery_km) : null,
       customerName: order.customer_name,
       customerPhone: order.customer_phone,
       tableNumber: order.table_number,
@@ -155,6 +158,22 @@ router.get('/drivers', async (req, res) => {
   }
 });
 
+// POST /api/orders/delivery-quote — fee for a delivery pin, shown at checkout.
+// Order placement works the fee out again; this is only a preview.
+router.post('/delivery-quote', async (req, res) => {
+  const lat = Number(req.body?.lat);
+  const lng = Number(req.body?.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return res.status(400).json({ error: 'Invalid delivery coordinates' });
+  }
+  try {
+    res.json(await quoteDelivery({ lat, lng }));
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 // POST /api/orders — place order (inserts header + lines, deducts inventory in a transaction)
 router.post('/', async (req, res) => {
   const conn = await pool.getConnection();
@@ -202,6 +221,10 @@ router.post('/', async (req, res) => {
     }
 
     const isStaff = STAFF_ROLES.has(req.user?.role);
+
+    const delivery = orderType === 'delivery' && lat != null && lng != null
+      ? await quoteDelivery({ lat, lng })
+      : { km: null, fee: 0 };
 
     // Normalize and validate every line item before touching the DB.
     for (const item of items) {
@@ -318,6 +341,9 @@ router.post('/', async (req, res) => {
       serverTotal += item.unitPrice * item.quantity;
     }
     serverTotal = Math.round(serverTotal * 100) / 100;
+    // Points are earned on the food only; the delivery fee is added after.
+    const itemsTotal = serverTotal;
+    serverTotal = Math.round((serverTotal + delivery.fee) * 100) / 100;
 
     // Needs are summed across lines, so two lines cannot both take the last unit.
     const stockNeeds = totalStockNeeds(stockLines);
@@ -329,7 +355,7 @@ router.post('/', async (req, res) => {
 
     // Customers earn points on what they spend; they are credited when the
     // order is completed. Staff orders keep the POS bookkeeping value.
-    const pointsEarnedFinal = isStaff ? safePointsEarned : pointsForTotal(serverTotal);
+    const pointsEarnedFinal = isStaff ? safePointsEarned : pointsForTotal(itemsTotal);
     // Staff can take payment while placing the order. Otherwise the order
     // stays unpaid until a cashier takes payment (PUT /:id/payment).
     const paidNow = isStaff && paid === true && paymentMethod != null;
@@ -345,8 +371,8 @@ router.post('/', async (req, res) => {
          (order_type, status, total, customer_user_id, customer_name, customer_phone,
           table_number, delivery_address, delivery_lat, delivery_lng,
           notes, payment_method, points_earned, points_redeemed,
-          created_by_user_id, paid_by_user_id, paid_at)
-       VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_by_user_id, paid_by_user_id, paid_at, delivery_fee, delivery_km)
+       VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING id, order_number`,
       [
             orderType || 'dine_in',
@@ -365,6 +391,8 @@ router.post('/', async (req, res) => {
             req.user?.id || null,
             paidNow ? req.user.id : null,
             paidAt,
+            delivery.fee,
+            delivery.km,
       ]
     );
     const orderId = orderResult.insertId;
@@ -411,6 +439,8 @@ router.post('/', async (req, res) => {
       orderType: orderType || 'dine_in',
       status: 'pending',
       total: serverTotal,
+      deliveryFee: delivery.fee,
+      deliveryKm: delivery.km,
       customerName: customerName || null,
       customerPhone: customerPhone || null,
       tableNumber: tableNumber || null,
