@@ -3,6 +3,7 @@ import cors from 'cors';
 import pool from './db.js';
 
 import menuRoutes from './routes/menu.js';
+import storeRoutes from './routes/store.js';
 import inventoryRoutes from './routes/inventory.js';
 import orderRoutes from './routes/orders.js';
 import customerRoutes from './routes/customers.js';
@@ -48,6 +49,16 @@ app.use('/api/menu-items', (req, res, next) => {
   run();
 });
 app.use('/api/menu-items', menuRoutes);
+
+// Store switches: anyone may read them, only managers and admins change them.
+const storeWriteAuth = [jwtCheck, loadUser, requireRole('manager', 'admin')];
+app.use('/api/store-status', (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  let i = 0;
+  const run = (err) => { if (err) return next(err); if (i < storeWriteAuth.length) storeWriteAuth[i++](req, res, run); else next(); };
+  run();
+});
+app.use('/api/store-status', storeRoutes);
 
 const optionAuth = [jwtCheck, loadUser, requireRole('manager', 'admin')];
 app.use('/api/option-groups', ...optionAuth, optionGroupRoutes);

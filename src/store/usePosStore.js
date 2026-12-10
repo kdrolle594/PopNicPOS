@@ -1,5 +1,6 @@
 import { reactive } from 'vue';
 import { getTier } from '../../shared/loyalty.js';
+import { DEFAULT_STORE_SETTINGS } from '../../shared/storeHours.js';
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -47,7 +48,26 @@ export function usePosStore() {
     loading: true,
     optionGroups: [],
     orderError: '',
+    // Staff switches: online ordering and breakfast (GET /api/store-status).
+    storeSettings: { ...DEFAULT_STORE_SETTINGS },
   });
+
+  // ── Store switches ─────────────────────────────────────────────────────────
+  // A failed read keeps the last known values; the server still enforces them.
+
+  async function loadStoreSettings() {
+    try {
+      state.storeSettings = await api('/store-status');
+    } catch (err) {
+      console.error('Failed to load store status:', err);
+    }
+  }
+
+  // Throws so the dashboard can show the server's message.
+  async function saveStoreSettings(patch) {
+    state.storeSettings = await api('/store-status', { method: 'PUT', body: patch });
+    return state.storeSettings;
+  }
 
   // ── Public (guest) loader ──────────────────────────────────────────────────
   // Fetches only the menu — no auth required. Called by MenuBrowser on mount.
@@ -55,7 +75,8 @@ export function usePosStore() {
   async function loadPublic() {
     state.loading = true;
     try {
-      state.menuItems = await api('/menu-items');
+      const [menuItems] = await Promise.all([api('/menu-items'), loadStoreSettings()]);
+      state.menuItems = menuItems;
     } catch (err) {
       console.error('Failed to load menu:', err);
     } finally {
@@ -88,6 +109,7 @@ export function usePosStore() {
       api('/inventory-items'),
       api('/orders'),
       api('/customers'),
+      loadStoreSettings(),
     ]);
     const [menuItems, inventoryItems, orders, loyaltyCustomers] = results;
     if (menuItems.status        === 'fulfilled') state.menuItems        = menuItems.value;
@@ -111,7 +133,8 @@ export function usePosStore() {
         const waiters = refreshWaiters;
         refreshWaiters = [];
         try {
-          state.menuItems = await api('/menu-items');
+          const [menuItems] = await Promise.all([api('/menu-items'), loadStoreSettings()]);
+          state.menuItems = menuItems;
         } catch (err) {
           console.error('Failed to refresh menu:', err);
         }
@@ -347,6 +370,8 @@ export function usePosStore() {
     getTier,
     loadPublic,
     loadAuthenticated,
+    loadStoreSettings,
+    saveStoreSettings,
     loadAll,
     addOrder,
     updateOrderStatus,

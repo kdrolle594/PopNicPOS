@@ -1,11 +1,12 @@
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import { usePosStore }   from '../../store/usePosStore.js';
 import { useCartStore }  from '../../store/useCartStore.js';
 import { useToast }      from '../../lib/useToast.js';
 import { subscribeMenu } from '../../lib/realtime.js';
 import { needsCustomization } from '../../../shared/menuOptions.js';
-import { isCategoryOpen, hoursFor, DEFAULT_RESTAURANT_TZ } from '../../../shared/menuHours.js';
+import { isCategoryOpen, hoursFor, BREAKFAST, DEFAULT_RESTAURANT_TZ } from '../../../shared/menuHours.js';
+import { onlineOrderingStatus } from '../../../shared/storeHours.js';
 import UiChip            from '../ui/UiChip.vue';
 import UiSkeleton        from '../ui/UiSkeleton.vue';
 import UiEmptyState      from '../ui/UiEmptyState.vue';
@@ -68,21 +69,27 @@ onUnmounted(() => {
 
 // ── Derived data ──────────────────────────────────────────────────────────────
 
+// Breakfast items are hidden while staff have breakfast switched off.
+const isBreakfast = (item) => String(item.category || '').toLowerCase() === BREAKFAST.category.toLowerCase();
+const shownItems = computed(() =>
+  store.state.menuItems.filter(
+    (i) => i.available && (store.state.storeSettings.breakfastEnabled || !isBreakfast(i)),
+  ),
+);
+
 const categories = computed(() => {
-  const cats = [
-    ...new Set(
-      store.state.menuItems
-        .filter((i) => i.available)
-        .map((i) => i.category),
-    ),
-  ];
+  const cats = [...new Set(shownItems.value.map((i) => i.category))];
   return ['All', ...cats];
 });
 
+// A category that disappears (e.g. breakfast switched off) falls back to All.
+watch(categories, (cats) => {
+  if (!cats.includes(selectedCategory.value)) selectedCategory.value = 'All';
+});
+
 const filteredItems = computed(() => {
-  const available = store.state.menuItems.filter((i) => i.available);
-  if (selectedCategory.value === 'All') return available;
-  return available.filter((i) => i.category === selectedCategory.value);
+  if (selectedCategory.value === 'All') return shownItems.value;
+  return shownItems.value.filter((i) => i.category === selectedCategory.value);
 });
 
 // Serving hours (breakfast). Re-checked every minute.
@@ -90,9 +97,15 @@ const RESTAURANT_TZ = import.meta.env.VITE_RESTAURANT_TZ || DEFAULT_RESTAURANT_T
 const now = ref(new Date());
 let clock = null;
 function closedLabel(item) {
-  if (isCategoryOpen(item.category, now.value, RESTAURANT_TZ)) return '';
+  const options = { breakfastEnabled: store.state.storeSettings.breakfastEnabled };
+  if (isCategoryOpen(item.category, now.value, RESTAURANT_TZ, options)) return '';
   return `Served ${hoursFor(item.category).label}`;
 }
+
+// Online ordering hours and the staff switch. Browsing stays open.
+const onlineStatus = computed(() =>
+  onlineOrderingStatus(store.state.storeSettings, now.value, RESTAURANT_TZ),
+);
 
 // ── Cart actions ──────────────────────────────────────────────────────────────
 
@@ -135,6 +148,10 @@ function onSheetClose() {
         @click="selectedCategory = cat"
       >{{ cat }}</UiChip>
     </nav>
+
+    <p v-if="!onlineStatus.open" class="c-notice c-notice--warning mb__closed" role="status">
+      {{ onlineStatus.message }} You can still look through the menu.
+    </p>
 
     <!-- ── Loading skeleton (8 cards) ───────────────────────────────────────── -->
     <div
@@ -210,6 +227,11 @@ function onSheetClose() {
 
 .mb__chips::-webkit-scrollbar {
   display: none;
+}
+
+/* ── Closed notice ────────────────────────────────────────────────────────── */
+.mb__closed {
+  margin: var(--space-4) var(--space-5) 0;
 }
 
 /* ── Grid ─────────────────────────────────────────────────────────────────── */

@@ -57,7 +57,8 @@ const filteredMenuItems = computed(() => {
 
 const RESTAURANT_TZ = import.meta.env.VITE_RESTAURANT_TZ || DEFAULT_RESTAURANT_TZ;
 function closedForHours(item) {
-  return !isCategoryOpen(item.category, now.value, RESTAURANT_TZ);
+  const options = { breakfastEnabled: state.storeSettings.breakfastEnabled };
+  return !isCategoryOpen(item.category, now.value, RESTAURANT_TZ, options);
 }
 
 const selectedCustomer = computed(() => state.loyaltyCustomers.find((c) => c.id === selectedCustomerId.value));
@@ -334,7 +335,9 @@ onUnmounted(() => {
         </div>
 
         <p v-if="selectedCategory === BREAKFAST.category && closedForHours({ category: BREAKFAST.category })" class="c-notice c-notice--warning">
-          Breakfast is served {{ BREAKFAST.label }}.
+          {{ state.storeSettings.breakfastEnabled
+            ? `Breakfast is served ${BREAKFAST.label}.`
+            : 'Breakfast is switched off. A manager can turn it back on from the dashboard.' }}
         </p>
 
         <div class="pos-items">
