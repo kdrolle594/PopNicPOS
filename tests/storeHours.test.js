@@ -26,6 +26,21 @@ describe('online ordering hours', () => {
     expect(localDayHour(local('2026-12-12T23:00:00'), TZ)).toEqual({ weekday: 6, hour: 23 });
   });
 
+  it('closes at midnight going into Sunday and reopens Monday at 6 AM', () => {
+    expect(isWithinOnlineHours(local('2026-12-13T00:00:00'), TZ)).toBe(false); // Sunday 12 AM
+    expect(isWithinOnlineHours(local('2026-12-14T05:59:00'), TZ)).toBe(false); // Monday
+  });
+
+  it('follows daylight saving time in summer', () => {
+    // July: Nassau is UTC-4. Saturday 11:30 PM local is Sunday 03:30 UTC.
+    expect(isWithinOnlineHours(new Date('2026-07-12T03:30:00Z'), TZ)).toBe(true);
+    // Sunday 6 AM local, still closed all day.
+    expect(isWithinOnlineHours(new Date('2026-07-12T10:00:00Z'), TZ)).toBe(false);
+    // Monday 6:00 AM local = 10:00 UTC.
+    expect(isWithinOnlineHours(new Date('2026-07-13T10:00:00Z'), TZ)).toBe(true);
+    expect(isWithinOnlineHours(new Date('2026-07-13T09:59:00Z'), TZ)).toBe(false);
+  });
+
   it('stays closed all day when staff switch it off', () => {
     const status = onlineOrderingStatus({ onlineOrderingEnabled: false }, local('2026-12-10T12:00:00'), TZ);
     expect(status).toMatchObject({ open: false, reason: 'paused' });

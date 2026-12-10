@@ -29,7 +29,7 @@ const sheetItem = computed(
 
 function reconcileCart() {
   if (!cart.state.items.length) return;
-  const { removed } = cart.reconcileWithMenu(store.state.menuItems);
+  const { removed } = cart.reconcileWithMenu(store.orderableMenu());
   if (removed.length) {
     toast.info(
       `${removed.join(', ')} ${removed.length === 1 ? 'is' : 'are'} no longer available and ${removed.length === 1 ? 'was' : 'were'} removed from your cart.`,

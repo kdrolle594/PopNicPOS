@@ -1,6 +1,7 @@
 import { reactive } from 'vue';
 import { getTier } from '../../shared/loyalty.js';
 import { DEFAULT_STORE_SETTINGS } from '../../shared/storeHours.js';
+import { BREAKFAST } from '../../shared/menuHours.js';
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -61,6 +62,14 @@ export function usePosStore() {
     } catch (err) {
       console.error('Failed to load store status:', err);
     }
+  }
+
+  // The menu without breakfast while breakfast is switched off. Used to drop
+  // breakfast lines from a customer's cart.
+  function orderableMenu() {
+    if (state.storeSettings.breakfastEnabled) return state.menuItems;
+    const breakfast = BREAKFAST.category.toLowerCase();
+    return state.menuItems.filter((i) => String(i.category || '').toLowerCase() !== breakfast);
   }
 
   // Throws so the dashboard can show the server's message.
@@ -372,6 +381,7 @@ export function usePosStore() {
     loadAuthenticated,
     loadStoreSettings,
     saveStoreSettings,
+    orderableMenu,
     loadAll,
     addOrder,
     updateOrderStatus,

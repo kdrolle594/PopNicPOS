@@ -214,6 +214,9 @@ describe.skipIf(!url)('API on Postgres', () => {
       const off = await call(users.admin, 'PUT', '/api/store-status', { onlineOrderingEnabled: false });
       expect(off.status).toBe(200);
       expect(off.body).toMatchObject({ onlineOrderingEnabled: false, breakfastEnabled: true, updatedByName: 'Test admin' });
+      // The public read shows only the switches, not who changed them.
+      expect((await call(null, 'GET', '/api/store-status')).body)
+        .toEqual({ onlineOrderingEnabled: false, breakfastEnabled: true });
       const blocked = await call(users.customer, 'POST', '/api/orders', { orderType: 'pickup', items: line });
       expect(blocked.status).toBe(409);
       expect(blocked.body.error).toContain('closed right now');

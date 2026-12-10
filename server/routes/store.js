@@ -6,9 +6,11 @@ import { loadStoreSettings, saveStoreSettings, isMissingTable } from '../lib/sto
 const router = Router();
 
 // GET /api/store-status — public; the storefront and POS read the switches.
+// Only the two switches: who changed them is staff information.
 router.get('/', async (req, res) => {
   try {
-    res.json(await loadStoreSettings(pool));
+    const { onlineOrderingEnabled, breakfastEnabled } = await loadStoreSettings(pool);
+    res.json({ onlineOrderingEnabled, breakfastEnabled });
   } catch (err) {
     console.error('GET /api/store-status error:', err);
     res.status(500).json({ error: 'Failed to load store status' });
@@ -29,7 +31,8 @@ router.put('/', async (req, res) => {
   try {
     const settings = await saveStoreSettings(pool, fields, req.user?.id);
     // Storefronts and POS terminals refetch the menu and the switches.
-    emitMenuChanged();
+    // Awaited so the serverless function doesn't end before it is sent.
+    await emitMenuChanged();
     res.json(settings);
   } catch (err) {
     if (isMissingTable(err)) {

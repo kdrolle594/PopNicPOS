@@ -215,8 +215,6 @@ async function submit() {
     storefrontView.value = 'orders';
   } catch (err) {
     toast.error(err.message || 'Failed to place order. Please try again.');
-    // The store may have closed or a switch changed since the page loaded.
-    pos.loadStoreSettings();
   } finally {
     submitting.value = false;
   }
@@ -224,7 +222,7 @@ async function submit() {
 
 async function syncMenuAfterRejection() {
   await pos.refreshMenu();
-  const { removed } = cart.reconcileWithMenu(pos.state.menuItems);
+  const { removed } = cart.reconcileWithMenu(pos.orderableMenu());
   if (removed.length) toast.info(`Removed from your cart: ${removed.join(', ')}.`);
 }
 
@@ -246,7 +244,7 @@ function lineKey(line) {
 // ── Mount: reconcile cart + prefill ──────────────────────────────────────────
 onMounted(async () => {
   await pos.loadPublic();
-  const { removed } = cart.reconcileWithMenu(pos.state.menuItems);
+  const { removed } = cart.reconcileWithMenu(pos.orderableMenu());
   if (removed.length) {
     toast.error(
       `No longer available: ${removed.join(', ')}. ` +
