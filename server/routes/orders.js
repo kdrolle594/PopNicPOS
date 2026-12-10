@@ -13,9 +13,11 @@ import {
 // lockDriver lock order: app_user(driver) -> driver_location -> customer_order.
 import { recalculateDriverRoute, lockDriver } from '../lib/driverRoute.js';
 import { pointsForTotal } from '../../shared/loyalty.js';
-import { isCategoryOpen, hoursFor, DEFAULT_RESTAURANT_TZ } from '../../shared/menuHours.js';
+import { isCategoryOpen, hoursFor, BREAKFAST, DEFAULT_RESTAURANT_TZ } from '../../shared/menuHours.js';
+import { onlineOrderingStatus } from '../../shared/storeHours.js';
+import { loadStoreSettings } from '../lib/storeSettings.js';
 
-// Restaurant time zone for menu hours (breakfast). Servers usually run in UTC.
+// Restaurant time zone for menu and online ordering hours. Servers usually run in UTC.
 const RESTAURANT_TZ = process.env.RESTAURANT_TZ || DEFAULT_RESTAURANT_TZ;
 import { creditLoyalty } from '../lib/loyalty.js';
 import { quoteDelivery } from '../lib/deliveryPricing.js';
@@ -176,6 +178,16 @@ router.post('/delivery-quote', async (req, res) => {
 
 // POST /api/orders — place order (inserts header + lines, deducts inventory in a transaction)
 router.post('/', async (req, res) => {
+  // Read the store switches before taking a connection for the transaction, so
+  // this never waits on the small pool while holding a connection.
+  const orderTime = new Date();
+  let storeSettings;
+  try {
+    storeSettings = await loadStoreSettings(pool);
+  } catch (err) {
+    console.error('Failed to load store settings:', err);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -222,6 +234,16 @@ router.post('/', async (req, res) => {
 
     const isStaff = STAFF_ROLES.has(req.user?.role);
 
+    // Customers can only order online during opening hours and while staff
+    // have online ordering switched on. Staff orders on the POS are not limited.
+    if (!isStaff) {
+      const online = onlineOrderingStatus(storeSettings, orderTime, RESTAURANT_TZ);
+      if (!online.open) {
+        await conn.rollback();
+        return res.status(409).json({ error: online.message, code: 'ONLINE_ORDERING_CLOSED' });
+      }
+    }
+
     const delivery = orderType === 'delivery' && lat != null && lng != null
       ? await quoteDelivery({ lat, lng })
       : { km: null, fee: 0 };
@@ -261,12 +283,16 @@ router.post('/', async (req, res) => {
         'SELECT id, name, category, price, available FROM menu_item WHERE id IN (?)', [menuItemIds]
       );
       for (const r of menuRows) menuMap.set(r.id, r);
-      const closed = menuRows.find((r) => !isCategoryOpen(r.category, new Date(), RESTAURANT_TZ));
+      const hourOptions = { breakfastEnabled: storeSettings.breakfastEnabled };
+      const closed = menuRows.find((r) => !isCategoryOpen(r.category, orderTime, RESTAURANT_TZ, hourOptions));
       if (closed) {
         await conn.rollback();
         const hours = hoursFor(closed.category);
+        const breakfastOff = hours === BREAKFAST && !storeSettings.breakfastEnabled;
         return res.status(409).json({
-          error: `${closed.name} is only served ${hours.label}`,
+          error: breakfastOff
+            ? `${closed.name} is not available because breakfast is off right now`
+            : `${closed.name} is only served ${hours.label}`,
           menuItemId: closed.id,
         });
       }

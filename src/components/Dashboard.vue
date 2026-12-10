@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue';
 import { usePosStore } from '../store/usePosStore';
+import StoreControls from './StoreControls.vue';
 
 const { state } = usePosStore();
 
@@ -115,6 +116,8 @@ const STAT_CARDS = computed(() => [
         <p class="dash-sub">Welcome back — here's what's happening today.</p>
       </div>
     </header>
+
+    <StoreControls />
 
     <!-- KPI Cards -->
     <div class="stats-grid">

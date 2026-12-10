@@ -16,6 +16,12 @@ vi.mock('express-oauth2-jwt-bearer', () => ({
   },
 }));
 
+// Online ordering depends on the clock, so pin it. Only Date is faked; real
+// timers keep the HTTP server and database client working.
+// Nassau is UTC-5 in December. 2026-12-10 is a Thursday.
+const NOON_THURSDAY = new Date('2026-12-10T12:00:00-05:00');
+const at = (isoLocal) => vi.setSystemTime(new Date(`${isoLocal}-05:00`));
+
 describe.skipIf(!url)('API on Postgres', () => {
   let server, base, pool;
   const users = {};
@@ -33,17 +39,22 @@ describe.skipIf(!url)('API on Postgres', () => {
     return { status: res.status, body: text ? JSON.parse(text) : null };
   };
 
+  // Date is frozen, so ids need their own randomness.
+  const uniq = () => `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+
   async function staff(role) {
-    const sub = `test|${role}-${Date.now()}`;
+    const sub = `test|${role}-${uniq()}`;
     const [r] = await pool.query(
       "INSERT INTO app_user (auth_uid, user_type, display_name, email) VALUES (?, 'employee', ?, ?)",
-      [sub, `Test ${role}`, `${role}-${Date.now()}@test.local`]
+      [sub, `Test ${role}`, `${role}-${uniq()}@test.local`]
     );
     await pool.query('INSERT INTO employee_profile (user_id, role) VALUES (?, ?)', [r.insertId, role]);
     return { sub, id: r.insertId };
   }
 
   beforeAll(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOON_THURSDAY);
     pool = (await import('../server/db.js')).default;
     const app = (await import('../server/app.js')).default;
     server = app.listen(0);
@@ -53,10 +64,12 @@ describe.skipIf(!url)('API on Postgres', () => {
     users.manager = await staff('manager');
     users.driver = await staff('driver');
     users.admin = await staff('admin');
-    users.customer = { sub: `test|cust-${Date.now()}`, email: `cust-${Date.now()}@test.local`, email_verified: true };
+    const c = uniq();
+    users.customer = { sub: `test|cust-${c}`, email: `cust-${c}@test.local`, email_verified: true };
   });
 
   afterAll(async () => {
+    vi.useRealTimers();
     server?.close();
     await pool?.end();
   });
@@ -140,23 +153,81 @@ describe.skipIf(!url)('API on Postgres', () => {
     expect(Number(loc.lat)).toBeCloseTo(40.72);
   });
 
-  it('rejects breakfast items outside 6-11 AM Eastern', async () => {
+  it('rejects breakfast items outside 6-11 AM, and all day when switched off', async () => {
     const [r] = await pool.query(
       "INSERT INTO menu_item (name, category, price, cost) VALUES ('Test Breakfast', 'Breakfast', 5, 1)"
     );
-    const hour = Number(new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23',
-    }).format(new Date()));
-    const res = await call(users.cashierA, 'POST', '/api/orders', {
+    const order = () => call(users.cashierA, 'POST', '/api/orders', {
       items: [{ menuItemId: r.insertId, name: 'Test Breakfast', quantity: 1, choiceIds: [] }],
     });
-    expect(res.status).toBe(hour >= 6 && hour < 11 ? 201 : 409);
-    await pool.query('DELETE FROM order_item WHERE menu_item_id = ?', [r.insertId]);
-    await pool.query('DELETE FROM menu_item WHERE id = ?', [r.insertId]);
+    try {
+      expect((await order()).status).toBe(409); // noon
+      at('2026-12-10T08:00:00');
+      expect((await order()).status).toBe(201);
+
+      expect((await call(users.manager, 'PUT', '/api/store-status', { breakfastEnabled: false })).status).toBe(200);
+      const off = await order();
+      expect(off.status).toBe(409);
+      expect(off.body.error).toContain('breakfast is off');
+    } finally {
+      await call(users.manager, 'PUT', '/api/store-status', { breakfastEnabled: true });
+      vi.setSystemTime(NOON_THURSDAY);
+      await pool.query('DELETE FROM order_item WHERE menu_item_id = ?', [r.insertId]);
+      await pool.query('DELETE FROM menu_item WHERE id = ?', [r.insertId]);
+    }
+  });
+
+  it('closes online ordering outside 6 AM to midnight and on Sunday', async () => {
+    const menu = (await call(null, 'GET', '/api/menu-items')).body;
+    const plate = menu.find((m) => m.name === 'Grill Chicken Plate');
+    const line = [{ menuItemId: plate.id, name: 'Grill Chicken Plate', quantity: 1, choiceIds: [] }];
+    const customerOrder = () => call(users.customer, 'POST', '/api/orders', { orderType: 'pickup', items: line });
+    try {
+      at('2026-12-10T05:59:00');
+      const early = await customerOrder();
+      expect(early.status).toBe(409);
+      expect(early.body.code).toBe('ONLINE_ORDERING_CLOSED');
+      at('2026-12-12T23:59:00'); // Saturday
+      expect((await customerOrder()).status).toBe(201);
+      at('2026-12-13T12:00:00'); // Sunday
+      expect((await customerOrder()).status).toBe(409);
+      // Staff can still ring up orders on the POS.
+      expect((await call(users.cashierA, 'POST', '/api/orders', { tableNumber: 1, items: line })).status).toBe(201);
+    } finally {
+      vi.setSystemTime(NOON_THURSDAY);
+    }
+  });
+
+  it('lets managers and admins switch online ordering off', async () => {
+    const menu = (await call(null, 'GET', '/api/menu-items')).body;
+    const plate = menu.find((m) => m.name === 'Grill Chicken Plate');
+    const line = [{ menuItemId: plate.id, name: 'Grill Chicken Plate', quantity: 1, choiceIds: [] }];
+
+    expect((await call(null, 'GET', '/api/store-status')).body)
+      .toMatchObject({ onlineOrderingEnabled: true, breakfastEnabled: true });
+    expect((await call(null, 'PUT', '/api/store-status', { onlineOrderingEnabled: false })).status).toBe(401);
+    expect((await call(users.customer, 'PUT', '/api/store-status', { onlineOrderingEnabled: false })).status).toBe(403);
+    expect((await call(users.cashierA, 'PUT', '/api/store-status', { onlineOrderingEnabled: false })).status).toBe(403);
+    expect((await call(users.manager, 'PUT', '/api/store-status', { onlineOrderingEnabled: 'no' })).status).toBe(400);
+
+    try {
+      const off = await call(users.admin, 'PUT', '/api/store-status', { onlineOrderingEnabled: false });
+      expect(off.status).toBe(200);
+      expect(off.body).toMatchObject({ onlineOrderingEnabled: false, breakfastEnabled: true, updatedByName: 'Test admin' });
+      // The public read shows only the switches, not who changed them.
+      expect((await call(null, 'GET', '/api/store-status')).body)
+        .toEqual({ onlineOrderingEnabled: false, breakfastEnabled: true });
+      const blocked = await call(users.customer, 'POST', '/api/orders', { orderType: 'pickup', items: line });
+      expect(blocked.status).toBe(409);
+      expect(blocked.body.error).toContain('closed right now');
+    } finally {
+      await call(users.manager, 'PUT', '/api/store-status', { onlineOrderingEnabled: true });
+    }
+    expect((await call(users.customer, 'POST', '/api/orders', { orderType: 'pickup', items: line })).status).toBe(201);
   });
 
   it('manages users, inventory, menu items and option groups', async () => {
-    const email = `new-${Date.now()}@test.local`;
+    const email = `new-${uniq()}@test.local`;
     const created = await call(users.admin, 'POST', '/api/users', { name: 'New Cook', email, role: 'kitchen' });
     expect(created.status).toBe(201);
     const dup = await call(users.admin, 'POST', '/api/users', { name: 'Dup', email: email.toUpperCase(), role: 'kitchen' });
@@ -166,7 +237,7 @@ describe.skipIf(!url)('API on Postgres', () => {
     expect((await call(users.admin, 'DELETE', `/api/users/${created.body.id}`)).status).toBeLessThan(300);
 
     const inv = await call(users.manager, 'POST', '/api/inventory-items', {
-      name: `Test Stock ${Date.now()}`, quantity: 5, unit: 'lbs', reorderLevel: 1, costPerUnit: 2,
+      name: `Test Stock ${uniq()}`, quantity: 5, unit: 'lbs', reorderLevel: 1, costPerUnit: 2,
     });
     expect(inv.status).toBe(201);
     expect((await call(users.manager, 'PUT', `/api/inventory-items/${inv.body.id}`, { ...inv.body, quantity: 7 })).status).toBe(200);
@@ -179,7 +250,7 @@ describe.skipIf(!url)('API on Postgres', () => {
     expect((await call(users.manager, 'PUT', `/api/menu-items/${item.body.id}`, { ...item.body, price: 4 })).status).toBe(200);
 
     const group = await call(users.manager, 'POST', '/api/option-groups', {
-      name: `Test Salsa ${Date.now()}`, minSelect: 0, maxSelect: 1,
+      name: `Test Salsa ${uniq()}`, minSelect: 0, maxSelect: 1,
       choices: [{ name: 'Mild', priceDelta: 0 }, { name: 'Hot', priceDelta: 0.5, inventoryItemId: inv.body.id, inventoryQty: 0.1 }],
     });
     expect(group.status).toBe(201);

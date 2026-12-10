@@ -78,7 +78,7 @@ Key views and their roles:
 
 `server/app.js` builds the Express app (CORS, routes, auth policy); `server/index.js` is the local dev entry that verifies the database connection (but continues on failure) and listens on `PORT`; `api/index.js` exports the same app for Vercel. A health check is exposed at `GET /api/health`.
 
-Routes: `/api/auth`, `/api/realtime`, `/api/menu-items`, `/api/option-groups`, `/api/option-choices`, `/api/inventory-items`, `/api/orders`, `/api/customers`, `/api/users`, `/api/driver`.
+Routes: `/api/auth`, `/api/realtime`, `/api/menu-items`, `/api/store-status`, `/api/option-groups`, `/api/option-choices`, `/api/inventory-items`, `/api/orders`, `/api/customers`, `/api/users`, `/api/driver`.
 
 **Auth middleware** (`server/middleware/auth.js`) exposes three pieces:
 - `jwtCheck` — `express-oauth2-jwt-bearer` verifying the Auth0 JWT (audience `AUTH0_AUDIENCE`, issuer `https://AUTH0_DOMAIN/`).
@@ -105,7 +105,11 @@ Loyalty: rules live in `shared/loyalty.js` (1 point per $10, tiers at 250/500/10
 
 Delivery fee: `shared/deliveryFee.js` charges $2.00 + $1.20 per km, at least $4.00. `server/lib/deliveryPricing.js` measures driving km from the restaurant with OpenRouteService (straight line if it fails). `POST /api/orders/delivery-quote` previews it at checkout, and order creation prices it again, stores `delivery_fee`/`delivery_km` and adds the fee to `total`. Points are earned on the food only.
 
-Menu hours: `shared/menuHours.js` limits the Breakfast category to 6–11 AM Eastern time. The server rejects out-of-hours items using `RESTAURANT_TZ`; the storefront and POS show them as unavailable.
+Menu hours: `shared/menuHours.js` limits the Breakfast category to 6–11 AM restaurant time (Bahamas, `America/Nassau`). The server rejects out-of-hours items using `RESTAURANT_TZ`; the storefront and POS show them as unavailable.
+
+Online ordering hours: `shared/storeHours.js` opens online ordering Monday to Saturday, 6 AM to midnight, and closes it all of Sunday. `POST /api/orders` rejects customer orders outside those hours with 409 `ONLINE_ORDERING_CLOSED`; staff (POS) orders are not limited. The storefront shows a closed notice and disables Place order.
+
+Store switches: the one-row `store_setting` table holds `online_ordering_enabled` and `breakfast_enabled`, read by `server/lib/storeSettings.js` (a missing table reads as both on). `GET /api/store-status` is public; `PUT` is manager/admin and publishes `menuChanged`. Managers and admins flip them in the Store switches card on the Dashboard (`StoreControls.vue`). Online ordering off closes the storefront at any hour; breakfast off hides breakfast online and blocks it on the POS and server even inside 6–11 AM.
 
 Delivery status flow: `ready` → `out_for_delivery` (only via `PUT /api/orders/:id/driver`) → `completed`; staff can also move `out_for_delivery` → `cancelled`. Status permission rules live in `server/lib/orderRules.js`. `driver_location` holds one row per driver with a non-empty route and is deleted when the route empties. Every route-changing transaction (claim, release, status change, `POST /api/driver/location`) first calls `lockDriver` (`server/lib/driverRoute.js`), so the lock order is always `app_user` (the driver's row, which always exists) → `driver_location` → `customer_order`.
 
@@ -118,13 +122,13 @@ Delivery status flow: `ready` → `out_for_delivery` (only via `PUT /api/orders/
 | `ABLY_API_KEY` | server | Ably realtime publishing + token issuing (realtime is silently disabled without it) |
 | `ORS_API_KEY` | server | OpenRouteService key for road routes and ETAs (without it, straight-line ETAs and no route line) |
 | `RESTAURANT_LAT` / `RESTAURANT_LNG` | server | Restaurant location for delivery fees (without it every delivery is charged the $4.00 minimum) |
-| `RESTAURANT_TZ` | server | IANA time zone for menu hours (default `America/New_York`) |
+| `RESTAURANT_TZ` | server | IANA time zone for menu and online ordering hours (default `America/Nassau`) |
 | `PORT` | server | HTTP port (default 3000, local dev only) |
 | `FRONTEND_URL` | server | CORS allowlist in production |
 | `AUTH0_DOMAIN` | server | Auth0 tenant domain (issuer) |
 | `AUTH0_AUDIENCE` | server | Auth0 API identifier for JWT audience check |
 | `VITE_API_URL` | frontend build | Backend base URL (empty = proxy) |
-| `VITE_RESTAURANT_TZ` | frontend build | Same zone as `RESTAURANT_TZ` for showing breakfast hours (default `America/New_York`) |
+| `VITE_RESTAURANT_TZ` | frontend build | Same zone as `RESTAURANT_TZ` for showing menu and online ordering hours (default `America/Nassau`) |
 | `VITE_BASE_PATH` | frontend build | GitHub Pages base path |
 | `VITE_AUTH0_DOMAIN` | frontend build | Auth0 tenant for SPA SDK |
 | `VITE_AUTH0_CLIENT_ID` | frontend build | Auth0 SPA client ID |

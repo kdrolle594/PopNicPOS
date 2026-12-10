@@ -207,12 +207,22 @@ CREATE TABLE IF NOT EXISTS app_data_migration (
   applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Switches that managers and admins set from the dashboard. One row only.
+CREATE TABLE IF NOT EXISTS store_setting (
+  id                       BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+  online_ordering_enabled  BOOLEAN NOT NULL DEFAULT TRUE,
+  breakfast_enabled        BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_by_user_id       BIGINT REFERENCES app_user (id) ON DELETE SET NULL,
+  updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO store_setting (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;
+
 -- updated_at triggers
 DO $$
 DECLARE t TEXT;
 BEGIN
   FOREACH t IN ARRAY ARRAY['app_user', 'employee_profile', 'customer_profile', 'menu_item',
-                           'inventory_item', 'menu_item_inventory', 'customer_order']
+                           'inventory_item', 'menu_item_inventory', 'customer_order', 'store_setting']
   LOOP
     EXECUTE format('DROP TRIGGER IF EXISTS trg_%1$s_updated_at ON %1$I', t);
     EXECUTE format('CREATE TRIGGER trg_%1$s_updated_at BEFORE UPDATE ON %1$I
@@ -230,7 +240,7 @@ BEGIN
   FOREACH t IN ARRAY ARRAY['app_user', 'employee_profile', 'customer_profile', 'menu_item',
                            'inventory_item', 'menu_item_inventory', 'option_group', 'option_choice',
                            'menu_item_option_group', 'customer_order', 'order_item', 'driver_location',
-                           'audit_log', 'app_data_migration']
+                           'audit_log', 'app_data_migration', 'store_setting']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     -- The anon/authenticated roles exist on Supabase, not on a plain local Postgres.

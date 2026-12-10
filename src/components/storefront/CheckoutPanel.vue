@@ -1,6 +1,8 @@
 <script setup>
-import { inject, ref, reactive, computed, onMounted, nextTick, watch } from 'vue';
+import { inject, ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue';
 import { lineSignature } from '../../../shared/menuOptions.js';
+import { onlineOrderingStatus } from '../../../shared/storeHours.js';
+import { DEFAULT_RESTAURANT_TZ } from '../../../shared/menuHours.js';
 import { useCartStore } from '../../store/useCartStore.js';
 import { useAuthStore } from '../../store/useAuthStore.js';
 import { usePosStore } from '../../store/usePosStore.js';
@@ -132,12 +134,23 @@ function validate() {
   return valid;
 }
 
+// ── Online ordering hours ────────────────────────────────────────────────────
+// Re-checked every minute. The server enforces the same rule.
+const RESTAURANT_TZ = import.meta.env.VITE_RESTAURANT_TZ || DEFAULT_RESTAURANT_TZ;
+const now = ref(new Date());
+const clock = setInterval(() => { now.value = new Date(); }, 60_000);
+onUnmounted(() => clearInterval(clock));
+const onlineStatus = computed(() =>
+  onlineOrderingStatus(pos.state.storeSettings, now.value, RESTAURANT_TZ),
+);
+
 // ── Submit ───────────────────────────────────────────────────────────────────
 const submitting = ref(false);
 
 const canSubmit = computed(() =>
   cart.state.items.length > 0 &&
   !submitting.value &&
+  onlineStatus.value.open &&
   (orderType.value !== 'delivery' || hasPin.value)
 );
 
@@ -209,7 +222,7 @@ async function submit() {
 
 async function syncMenuAfterRejection() {
   await pos.refreshMenu();
-  const { removed } = cart.reconcileWithMenu(pos.state.menuItems);
+  const { removed } = cart.reconcileWithMenu(pos.orderableMenu());
   if (removed.length) toast.info(`Removed from your cart: ${removed.join(', ')}.`);
 }
 
@@ -231,7 +244,7 @@ function lineKey(line) {
 // ── Mount: reconcile cart + prefill ──────────────────────────────────────────
 onMounted(async () => {
   await pos.loadPublic();
-  const { removed } = cart.reconcileWithMenu(pos.state.menuItems);
+  const { removed } = cart.reconcileWithMenu(pos.orderableMenu());
   if (removed.length) {
     toast.error(
       `No longer available: ${removed.join(', ')}. ` +
@@ -416,6 +429,9 @@ onMounted(async () => {
         </div>
 
         <!-- ── Submit ───────────────────────────────────── -->
+        <p v-if="!onlineStatus.open" class="c-notice c-notice--warning" role="status">
+          {{ onlineStatus.message }}
+        </p>
         <UiButton
           type="submit"
           variant="primary"
