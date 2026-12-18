@@ -309,7 +309,39 @@ export function usePosStore() {
     } : order));
   }
 
+  // Replace one order with a fresh copy (after a void or refund, or the orderAdjusted event).
+  function applyOrderUpdate(updated) {
+    if (!updated?.id) return;
+    const known = state.orders.some((o) => o.id === updated.id);
+    state.orders = known
+      ? state.orders.map((o) => (o.id === updated.id ? updated : o))
+      : [...state.orders, updated];
+  }
+
+  // A manager voids lines on an unpaid order or refunds a paid one.
+  // Returns { adjustment, order } or null (the error is in state.orderError).
+  async function adjustOrder(orderId, payload) {
+    state.orderError = '';
+    try {
+      const result = await api(`/orders/${orderId}/adjustments`, { method: 'POST', body: payload });
+      applyOrderUpdate(result.order);
+      if (payload.restock) {
+        try {
+          state.inventoryItems = await api('/inventory-items');
+        } catch {}
+      }
+      return result;
+    } catch (err) {
+      console.error('Failed to adjust order:', err);
+      state.orderError = err.message;
+      return null;
+    }
+  }
+
+  // Returns true when the change went through; otherwise the server's reason
+  // is in state.orderError.
   async function updateOrderStatus(orderId, status) {
+    state.orderError = '';
     try {
       await api(`/orders/${orderId}/status`, { method: 'PUT', body: { status } });
       state.orders = state.orders.map((order) => {
@@ -320,8 +352,11 @@ export function usePosStore() {
           completedAt: status === 'completed' ? new Date().toISOString() : order.completedAt,
         };
       });
+      return true;
     } catch (err) {
       console.error('Failed to update order status:', err);
+      state.orderError = err.message;
+      return false;
     }
   }
 
@@ -399,6 +434,8 @@ export function usePosStore() {
     fetchMe,
     payOrder,
     applyPayment,
+    applyOrderUpdate,
+    adjustOrder,
     updateMe,
     refreshMenu,
     loadOptionGroups,

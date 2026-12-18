@@ -275,4 +275,121 @@ describe.skipIf(!url)('API on Postgres', () => {
     expect(upd.status).toBe(200);
     expect(upd.body.tier).toBe('silver');
   });
+
+  describe('voids and refunds', () => {
+    let plate;
+    const reason = 'Customer changed mind';
+    const adjust = (who, id, body) => call(who, 'POST', `/api/orders/${id}/adjustments`, body);
+    const posOrder = (who, quantity, paid) => call(who, 'POST', '/api/orders', {
+      tableNumber: 5,
+      ...(paid ? { paid: true, paymentMethod: 'card' } : {}),
+      items: [{ menuItemId: plate.id, name: 'Grill Chicken Plate', quantity, choiceIds: [] }],
+    });
+    const lineOf = (order) => order.items[0];
+    const stockOf = async (id) => {
+      const [[row]] = await pool.query('SELECT quantity FROM inventory_item WHERE id = ?', [id]);
+      return Number(row.quantity);
+    };
+
+    beforeAll(async () => {
+      const menu = (await call(null, 'GET', '/api/menu-items')).body;
+      plate = menu.find((m) => m.name === 'Grill Chicken Plate');
+    });
+
+    it('is for managers and admins only, with a reason', async () => {
+      const sent = await posOrder(users.cashierA, 2, false);
+      expect((await adjust(users.cashierA, sent.body.id, { kind: 'void', reason, all: true })).status).toBe(403);
+      expect((await adjust(users.manager, sent.body.id, { kind: 'void', reason: '', all: true })).status).toBe(400);
+      expect((await adjust(users.manager, 999999999, { kind: 'void', reason, all: true })).status).toBe(404);
+    });
+
+    it('voids part of an unpaid order, then the rest cancels it', async () => {
+      const sent = await posOrder(users.cashierA, 3, false);
+      const line = lineOf(sent.body);
+      const part = await adjust(users.manager, sent.body.id, {
+        kind: 'void', reason, lines: [{ orderItemId: line.id, quantity: 1 }],
+      });
+      expect(part.status).toBe(201);
+      expect(part.body.order.total).toBeCloseTo(line.price * 2);
+      expect(part.body.order.status).toBe('pending');
+      expect(lineOf(part.body.order).voidedQuantity).toBe(1);
+      expect(part.body.adjustment).toMatchObject({ kind: 'void', reason, createdByName: 'Test manager' });
+
+      // Paying the rest still works; a void after payment does not.
+      const rest = await adjust(users.admin, sent.body.id, { kind: 'void', reason, all: true });
+      expect(rest.status).toBe(201);
+      expect(rest.body.order).toMatchObject({ status: 'cancelled', total: 0 });
+      expect(rest.body.adjustment.cancelledOrder).toBe(true);
+
+      const list = (await call(users.manager, 'GET', '/api/orders')).body;
+      expect(list.find((o) => o.id === sent.body.id).adjustments).toHaveLength(2);
+    });
+
+    it('refunds part of a paid order, with stock back only when asked', async () => {
+      const [[link]] = await pool.query(
+        'SELECT inventory_item_id, quantity_used FROM menu_item_inventory WHERE menu_item_id = ? LIMIT 1', [plate.id]
+      );
+      const paid = await posOrder(users.cashierA, 3, true);
+      const line = lineOf(paid.body);
+      expect((await adjust(users.manager, paid.body.id, { kind: 'void', reason, all: true })).status).toBe(409);
+
+      const before = link ? await stockOf(link.inventory_item_id) : 0;
+      const one = await adjust(users.manager, paid.body.id, {
+        kind: 'refund', reason: 'Cold food', lines: [{ orderItemId: line.id, quantity: 1 }], restock: true,
+      });
+      expect(one.status).toBe(201);
+      expect(one.body.order.total).toBeCloseTo(line.price * 3);
+      expect(one.body.order.refundedTotal).toBeCloseTo(line.price);
+      expect(one.body.adjustment).toMatchObject({ refundMethod: 'card', restocked: true });
+      if (link) expect(await stockOf(link.inventory_item_id)).toBeCloseTo(before + Number(link.quantity_used));
+
+      expect((await adjust(users.manager, paid.body.id, {
+        kind: 'refund', reason, lines: [{ orderItemId: line.id, quantity: 3 }],
+      })).status).toBe(409);
+
+      // Paid orders are not cancelled through a status change.
+      const cancel = await call(users.manager, 'PUT', `/api/orders/${paid.body.id}/status`, { status: 'cancelled' });
+      expect(cancel.status).toBe(409);
+
+      // Refunding everything that is left on an active order cancels it.
+      const all = await adjust(users.manager, paid.body.id, { kind: 'refund', reason, all: true, refundMethod: 'cash' });
+      expect(all.status).toBe(201);
+      expect(all.body.order).toMatchObject({ status: 'cancelled' });
+      expect(all.body.order.refundedTotal).toBeCloseTo(line.price * 3);
+      expect(all.body.adjustment.refundMethod).toBe('cash');
+      if (link) expect(await stockOf(link.inventory_item_id)).toBeCloseTo(before + Number(link.quantity_used));
+    });
+
+    it('keeps a completed order completed and takes back the points on what was refunded', async () => {
+      // 4 plates earn floor(4 * price / 10) points once completed.
+      const placed = await call(users.customer, 'POST', '/api/orders', {
+        orderType: 'pickup',
+        items: [{ menuItemId: plate.id, name: 'Grill Chicken Plate', quantity: 4, choiceIds: [] }],
+      });
+      const id = placed.body.id;
+      expect((await call(users.cashierB, 'PUT', `/api/orders/${id}/payment`, { paymentMethod: 'cash' })).status).toBe(200);
+      for (const status of ['preparing', 'ready', 'completed']) {
+        expect((await call(users.manager, 'PUT', `/api/orders/${id}/status`, { status })).status).toBe(200);
+      }
+      const before = (await call(users.customer, 'GET', '/api/customers/me')).body;
+
+      const line = lineOf(placed.body);
+      const res = await adjust(users.manager, id, {
+        kind: 'refund', reason, lines: [{ orderItemId: line.id, quantity: 2 }],
+      });
+      expect(res.status).toBe(201);
+      expect(res.body.order.status).toBe('completed');
+      const keptPoints = Math.floor((line.price * 2) / 10);
+      expect(res.body.order.pointsEarned).toBe(keptPoints);
+      expect(res.body.adjustment.pointsReversed).toBe(placed.body.pointsEarned - keptPoints);
+
+      const after = (await call(users.customer, 'GET', '/api/customers/me')).body;
+      expect(after.points).toBe(before.points - (placed.body.pointsEarned - keptPoints));
+
+      // Customers see the refund total but not the reasons.
+      const mine = (await call(users.customer, 'GET', '/api/orders')).body.find((o) => o.id === id);
+      expect(mine.refundedTotal).toBeCloseTo(line.price * 2);
+      expect(mine.adjustments).toBeUndefined();
+    });
+  });
 });

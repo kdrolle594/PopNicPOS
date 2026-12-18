@@ -43,6 +43,13 @@ describe('canChangeStatus', () => {
   it('lets a manager complete a delivery they are carrying', () => {
     expect(canChangeStatus(manager, order({ status: 'out_for_delivery', driverUserId: 40 }), 'completed')).toEqual({ ok: true });
   });
+  it('sends paid orders to a refund instead of a cancel', () => {
+    expect(canChangeStatus(manager, order({ paid: true }), 'cancelled')).toMatchObject({ ok: false, code: 409 });
+    expect(canChangeStatus(kitchen, order({ status: 'out_for_delivery', driverUserId: 20, paid: true }), 'cancelled'))
+      .toMatchObject({ ok: false, code: 409 });
+    expect(canChangeStatus(customer, order({ paid: true }), 'cancelled')).toMatchObject({ ok: false, code: 409 });
+    expect(canChangeStatus(kitchen, order({ paid: true }), 'preparing')).toEqual({ ok: true });
+  });
   it('rejects unknown roles', () => {
     expect(canChangeStatus({ role: 'guest', id: 1 }, order(), 'cancelled')).toMatchObject({ ok: false, code: 403 });
   });

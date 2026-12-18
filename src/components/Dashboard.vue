@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { usePosStore } from '../store/usePosStore';
 import StoreControls from './StoreControls.vue';
+import { netTotal, netQuantity } from '../../shared/orderAdjustments.js';
 
 const { state } = usePosStore();
 
@@ -17,8 +18,9 @@ const stats = computed(() => {
     return d.getMonth() === month && d.getFullYear() === year;
   });
 
-  const todayRevenue = todayOrders.reduce((s, o) => s + o.total, 0);
-  const monthRevenue = monthOrders.reduce((s, o) => s + o.total, 0);
+  // Refunds come off revenue.
+  const todayRevenue = todayOrders.reduce((s, o) => s + netTotal(o), 0);
+  const monthRevenue = monthOrders.reduce((s, o) => s + netTotal(o), 0);
 
   return {
     todayRevenue,
@@ -39,7 +41,7 @@ const categoryRevenue = computed(() => {
     order.items.forEach((item) => {
       const mi = state.menuItems.find((m) => m.id === item.menuItemId);
       const cat = mi?.category || 'Other';
-      byCategory.set(cat, (byCategory.get(cat) || 0) + item.price * item.quantity);
+      byCategory.set(cat, (byCategory.get(cat) || 0) + item.price * netQuantity(item));
     });
   });
   const rows = Array.from(byCategory.entries()).map(([category, revenue]) => ({ category, revenue }));

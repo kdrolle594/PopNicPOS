@@ -29,6 +29,11 @@ export function emitOrderPaid(payment) {
   return publish('orders', 'orderPaid', payment);
 }
 
+// Staff only: an order after a void or refund, in the GET /api/orders staff shape.
+export function emitOrderAdjusted(order) {
+  return publish('orders', 'orderAdjusted', order);
+}
+
 // Staff get every status change; the order's own customer (if it belongs to an
 // account) gets it on their private channel.
 export async function emitOrderStatusUpdated(orderId, status, customerUserId = null) {

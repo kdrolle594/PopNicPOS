@@ -6,8 +6,7 @@ import { getTier } from '../../shared/loyalty.js';
 // the POS updates the chosen loyalty customer itself.
 export async function creditLoyalty(conn, orderId) {
   const [[order]] = await conn.query(
-    `SELECT customer_user_id, total, points_earned, points_credited
-       FROM customer_order WHERE id = ? FOR UPDATE`,
+    'SELECT * FROM customer_order WHERE id = ? FOR UPDATE',
     [orderId]
   );
   if (!order || order.points_credited) return null;
@@ -27,7 +26,8 @@ export async function creditLoyalty(conn, orderId) {
             total_spent = total_spent + ?, orders_count = orders_count + 1,
             last_visit = CURRENT_TIMESTAMP
       WHERE user_id = ?`,
-    [points, getTier(points), Number(order.total), order.customer_user_id]
+    // Count what the customer kept: refunds made before completion come off.
+    [points, getTier(points), Math.max(0, Number(order.total) - Number(order.refunded_total ?? 0)), order.customer_user_id]
   );
   return { userId: order.customer_user_id, points };
 }

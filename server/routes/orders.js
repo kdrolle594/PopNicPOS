@@ -2,8 +2,9 @@ import { Router } from 'express';
 import pool from '../db.js';
 import {
   emitNewOrder, emitOrderPaid, emitOrderStatusUpdated, emitOrderDriverAssigned, emitMenuChanged, emitRoutePublishes,
+  emitOrderAdjusted,
 } from '../realtime.js';
-import { resolveLine, OrderLineError, snapshotStock } from '../lib/orderOptions.js';
+import { resolveLine, OrderLineError } from '../lib/orderOptions.js';
 import { totalStockNeeds, findShortfall, crossesThreshold } from '../lib/availability.js';
 import { loadOptionData, loadStock, loadThresholds, groupsForItem } from '../lib/optionData.js';
 
@@ -21,6 +22,10 @@ import { loadStoreSettings } from '../lib/storeSettings.js';
 const RESTAURANT_TZ = process.env.RESTAURANT_TZ || DEFAULT_RESTAURANT_TZ;
 import { creditLoyalty } from '../lib/loyalty.js';
 import { quoteDelivery } from '../lib/deliveryPricing.js';
+import { loadAdjustments, restockLines, adjustLoyalty } from '../lib/orderAdjust.js';
+import {
+  planAdjustment, remainingQuantity, remainingFoodTotal, ADJUSTMENT_ROLES,
+} from '../../shared/orderAdjustments.js';
 
 const router = Router();
 
@@ -39,6 +44,79 @@ function parseCustomizations(raw) {
   } catch {
     return {};
   }
+}
+
+// The JSON shape GET /api/orders returns. Customers never see who entered or
+// paid an order, the driver's user id, or the reasons behind voids and refunds.
+function toOrderJson(order, items, { isCustomer = false, totalStops = null, adjustments = [] } = {}) {
+  return {
+    id: order.id,
+    orderNumber: order.order_number,
+    orderType: order.order_type,
+    status: order.status,
+    total: Number(order.total),
+    refundedTotal: Number(order.refunded_total ?? 0),
+    deliveryFee: Number(order.delivery_fee ?? 0),
+    deliveryFeeRefunded: Boolean(order.delivery_fee_refunded),
+    deliveryKm: order.delivery_km != null ? Number(order.delivery_km) : null,
+    customerName: order.customer_name,
+    customerPhone: order.customer_phone,
+    tableNumber: order.table_number,
+    deliveryAddress: order.delivery_address,
+    deliveryLat: order.delivery_lat != null ? Number(order.delivery_lat) : null,
+    deliveryLng: order.delivery_lng != null ? Number(order.delivery_lng) : null,
+    notes: order.notes,
+    paymentMethod: order.payment_method,
+    pointsEarned: order.points_earned,
+    pointsRedeemed: order.points_redeemed,
+    paidAt: order.paid_at ? new Date(order.paid_at).toISOString() : null,
+    ...(isCustomer ? {} : {
+      createdByUserId: order.created_by_user_id ?? null,
+      createdByName: order.created_by_name ?? null,
+      paidByUserId: order.paid_by_user_id ?? null,
+      paidByName: order.paid_by_name ?? null,
+      adjustments,
+    }),
+    driverName: order.driver_name,
+    driverPhone: order.driver_phone,
+    ...(isCustomer
+      ? { totalStops: order.driver_user_id != null ? totalStops : null }
+      : { driverUserId: order.driver_user_id ?? null }),
+    queuePosition: order.queue_position ?? null,
+    etaAt: order.eta_at ? new Date(order.eta_at).toISOString() : null,
+    createdAt: order.created_at,
+    completedAt: order.completed_at,
+    items: items.map((i) => ({
+      id: i.id,
+      menuItemId: i.menu_item_id,
+      name: i.line_name,
+      quantity: i.quantity,
+      voidedQuantity: i.voided_quantity ?? 0,
+      refundedQuantity: i.refunded_quantity ?? 0,
+      price: Number(i.unit_price),
+      paidWithPoints: Boolean(i.paid_with_points),
+      notes: i.notes,
+      options: parseCustomizations(i.customizations),
+    })),
+  };
+}
+
+// One order in the staff shape, for responses and realtime events.
+async function loadStaffOrder(db, orderId) {
+  const [[order]] = await db.query(
+    `SELECT o.*,
+            COALESCE(NULLIF(cb.display_name, ''), cb.email) AS created_by_name,
+            COALESCE(NULLIF(pb.display_name, ''), pb.email) AS paid_by_name
+       FROM customer_order o
+       LEFT JOIN app_user cb ON cb.id = o.created_by_user_id
+       LEFT JOIN app_user pb ON pb.id = o.paid_by_user_id
+      WHERE o.id = ?`,
+    [orderId]
+  );
+  if (!order) return null;
+  const [items] = await db.query('SELECT * FROM order_item WHERE order_id = ? ORDER BY id', [orderId]);
+  const adjustments = await loadAdjustments(db, [orderId]);
+  return toOrderJson(order, items, { adjustments: adjustments.get(orderId) || [] });
 }
 
 // GET /api/orders — list all orders with line items
@@ -84,51 +162,11 @@ router.get('/', async (req, res) => {
       }
     }
 
-    const result = orders.map((order) => ({
-      id: order.id,
-      orderNumber: order.order_number,
-      orderType: order.order_type,
-      status: order.status,
-      total: Number(order.total),
-      deliveryFee: Number(order.delivery_fee ?? 0),
-      deliveryKm: order.delivery_km != null ? Number(order.delivery_km) : null,
-      customerName: order.customer_name,
-      customerPhone: order.customer_phone,
-      tableNumber: order.table_number,
-      deliveryAddress: order.delivery_address,
-      deliveryLat: order.delivery_lat != null ? Number(order.delivery_lat) : null,
-      deliveryLng: order.delivery_lng != null ? Number(order.delivery_lng) : null,
-      notes: order.notes,
-      paymentMethod: order.payment_method,
-      pointsEarned: order.points_earned,
-      pointsRedeemed: order.points_redeemed,
-      paidAt: order.paid_at ? new Date(order.paid_at).toISOString() : null,
-      ...(isCustomer ? {} : {
-        createdByUserId: order.created_by_user_id ?? null,
-        createdByName: order.created_by_name ?? null,
-        paidByUserId: order.paid_by_user_id ?? null,
-        paidByName: order.paid_by_name ?? null,
-      }),
-      driverName: order.driver_name,
-      driverPhone: order.driver_phone,
-      ...(isCustomer
-        ? { totalStops: order.driver_user_id != null ? stopCounts.get(order.driver_user_id) ?? null : null }
-        : { driverUserId: order.driver_user_id ?? null }),
-      queuePosition: order.queue_position ?? null,
-      etaAt: order.eta_at ? new Date(order.eta_at).toISOString() : null,
-      createdAt: order.created_at,
-      completedAt: order.completed_at,
-      items: items
-        .filter((i) => i.order_id === order.id)
-        .map((i) => ({
-          menuItemId: i.menu_item_id,
-          name: i.line_name,
-          quantity: i.quantity,
-          price: Number(i.unit_price),
-          paidWithPoints: Boolean(i.paid_with_points),
-          notes: i.notes,
-          options: parseCustomizations(i.customizations),
-        })),
+    const adjustments = isCustomer ? new Map() : await loadAdjustments(pool, orders.map((o) => o.id));
+    const result = orders.map((order) => toOrderJson(order, items.filter((i) => i.order_id === order.id), {
+      isCustomer,
+      totalStops: order.driver_user_id != null ? stopCounts.get(order.driver_user_id) ?? null : null,
+      adjustments: adjustments.get(order.id) || [],
     }));
 
     res.json(result);
@@ -426,7 +464,7 @@ router.post('/', async (req, res) => {
 
     // Insert order line items
     for (const item of items) {
-      await conn.query(
+      const [line] = await conn.query(
         `INSERT INTO order_item
            (order_id, menu_item_id, line_name, quantity, unit_price, paid_with_points, notes, customizations)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -441,6 +479,7 @@ router.post('/', async (req, res) => {
           JSON.stringify(item.customizations || {}),
         ]
       );
+      item.orderItemId = line.insertId;
     }
 
     // Deduct stock (rows already locked above) and note what changed.
@@ -484,10 +523,16 @@ router.post('/', async (req, res) => {
       paidByName: paidNow ? req.user?.name || null : null,
       createdAt: new Date().toISOString(),
       completedAt: null,
+      refundedTotal: 0,
+      deliveryFeeRefunded: false,
+      adjustments: [],
       items: items.map((i) => ({
+        id: i.orderItemId,
         menuItemId: i.menuItemId || null,
         name: i.name,
         quantity: i.quantity,
+        voidedQuantity: 0,
+        refundedQuantity: 0,
         price: i.unitPrice,
         paidWithPoints: Boolean(i.paidWithPoints),
         notes: i.notes || null,
@@ -530,7 +575,7 @@ router.put('/:id/status', async (req, res) => {
     if (peek.driver_user_id != null) await lockDriver(conn, peek.driver_user_id);
 
     const [[current]] = await conn.query(
-      'SELECT status, customer_user_id, driver_user_id FROM customer_order WHERE id = ? FOR UPDATE',
+      'SELECT status, customer_user_id, driver_user_id, paid_at FROM customer_order WHERE id = ? FOR UPDATE',
       [orderId]
     );
     if (!current) {
@@ -544,7 +589,10 @@ router.put('/:id/status', async (req, res) => {
 
     const verdict = canChangeStatus(
       req.user,
-      { status: current.status, customerUserId: current.customer_user_id, driverUserId: current.driver_user_id },
+      {
+        status: current.status, customerUserId: current.customer_user_id,
+        driverUserId: current.driver_user_id, paid: current.paid_at != null,
+      },
       status
     );
     if (!verdict.ok) {
@@ -554,37 +602,22 @@ router.put('/:id/status', async (req, res) => {
 
     const isCancelling = status === 'cancelled' && current.status !== 'cancelled';
 
-    const stockChanges = new Map();
+    let stockChanges = new Map();
     let thresholds = new Map();
     if (isCancelling) {
-      const [orderItems] = await conn.query(
-        'SELECT menu_item_id, quantity, customizations FROM order_item WHERE order_id = ?',
-        [orderId]
-      );
-      const restock = new Map();
-      const add = (id, qty) => restock.set(id, (restock.get(id) || 0) + qty);
-      for (const item of orderItems) {
-        if (item.menu_item_id) {
-          const [recipeLinks] = await conn.query(
-            'SELECT inventory_item_id, quantity_used FROM menu_item_inventory WHERE menu_item_id = ?',
-            [item.menu_item_id]
-          );
-          for (const link of recipeLinks) add(link.inventory_item_id, Number(link.quantity_used) * item.quantity);
-        }
-        for (const s of snapshotStock(parseCustomizations(item.customizations))) {
-          add(s.inventoryItemId, s.inventoryQty * item.quantity);
-        }
-      }
-      const before = await loadStock(conn, [...restock.keys()], { forUpdate: true });
-      for (const [invId, qty] of restock) {
-        if (!before.has(invId)) continue;
-        await conn.query(
-          'UPDATE inventory_item SET quantity = quantity + ?, last_updated = NOW() WHERE id = ?',
-          [qty, invId]
-        );
-        stockChanges.set(invId, { before: before.get(invId), after: before.get(invId) + qty });
-      }
-      thresholds = await loadThresholds(conn, [...stockChanges.keys()]);
+      // Only units still on the order: voided or refunded units were restocked
+      // (or written off) when they were taken off.
+      const [orderItems] = await conn.query('SELECT * FROM order_item WHERE order_id = ?', [orderId]);
+      const lines = orderItems
+        .map((i) => ({
+          menu_item_id: i.menu_item_id,
+          customizations: i.customizations,
+          quantity: remainingQuantity({
+            quantity: i.quantity, voidedQuantity: i.voided_quantity, refundedQuantity: i.refunded_quantity,
+          }),
+        }))
+        .filter((l) => l.quantity > 0);
+      ({ stockChanges, thresholds } = await restockLines(conn, lines));
     }
 
     // Only stamp completed_at when first transitioning to 'completed'
@@ -672,6 +705,147 @@ router.put('/:id/payment', async (req, res) => {
     };
     await emitOrderPaid(payment);
     res.json(payment);
+  } catch (err) {
+    await conn.rollback();
+    console.error(err);
+    res.status(500).json({ error: 'Internal server error' });
+  } finally {
+    conn.release();
+  }
+});
+
+// POST /api/orders/:id/adjustments — a manager or admin voids lines on an
+// unpaid order, or refunds all or part of a paid one, with a reason.
+// Body: { kind: 'void' | 'refund', reason, all?, lines?: [{ orderItemId, quantity }],
+//         refundDeliveryFee?, restock?, refundMethod? }
+// Voiding every line cancels the order. A full refund cancels it too unless it
+// was already completed. Stock goes back only when restock is true.
+router.post('/:id/adjustments', async (req, res) => {
+  if (!ADJUSTMENT_ROLES.has(req.user?.role)) {
+    return res.status(403).json({ error: 'Only managers and admins can void or refund orders' });
+  }
+  const orderId = Number(req.params.id);
+  if (!Number.isInteger(orderId) || orderId < 1) {
+    return res.status(400).json({ error: 'Invalid order id' });
+  }
+  const body = req.body || {};
+  if (body.refundMethod != null && !VALID_PAYMENT_METHODS.has(body.refundMethod)) {
+    return res.status(400).json({ error: `refundMethod must be one of: ${[...VALID_PAYMENT_METHODS].join(', ')}` });
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // Same lock order as status changes: the driver first, then the order.
+    const [[peek]] = await conn.query('SELECT driver_user_id FROM customer_order WHERE id = ?', [orderId]);
+    if (!peek) {
+      await conn.rollback();
+      return res.status(404).json({ error: 'Order not found' });
+    }
+    if (peek.driver_user_id != null) await lockDriver(conn, peek.driver_user_id);
+    const [[order]] = await conn.query('SELECT * FROM customer_order WHERE id = ? FOR UPDATE', [orderId]);
+    if ((order.driver_user_id ?? null) !== (peek.driver_user_id ?? null)) {
+      await conn.rollback();
+      return res.status(409).json({ error: 'Order changed, try again' });
+    }
+
+    const [itemRows] = await conn.query('SELECT * FROM order_item WHERE order_id = ? ORDER BY id FOR UPDATE', [orderId]);
+    const items = itemRows.map((i) => ({
+      id: i.id,
+      name: i.line_name,
+      quantity: i.quantity,
+      price: Number(i.unit_price),
+      voidedQuantity: i.voided_quantity,
+      refundedQuantity: i.refunded_quantity,
+    }));
+    const plan = planAdjustment({
+      status: order.status,
+      paid: order.paid_at != null,
+      deliveryFee: Number(order.delivery_fee ?? 0),
+      deliveryFeeRefunded: Boolean(order.delivery_fee_refunded),
+    }, items, body);
+    if (!plan.ok) {
+      await conn.rollback();
+      return res.status(plan.code).json({ error: plan.error });
+    }
+
+    // Take the units off their lines.
+    const column = plan.kind === 'void' ? 'voided_quantity' : 'refunded_quantity';
+    for (const line of plan.lines) {
+      await conn.query(`UPDATE order_item SET ${column} = ${column} + ? WHERE id = ?`, [line.quantity, line.orderItemId]);
+      const item = items.find((i) => i.id === line.orderItemId);
+      if (plan.kind === 'void') item.voidedQuantity += line.quantity;
+      else item.refundedQuantity += line.quantity;
+    }
+
+    const restock = body.restock === true && plan.lines.length > 0;
+    let stockChanges = new Map();
+    let thresholds = new Map();
+    if (restock) {
+      ({ stockChanges, thresholds } = await restockLines(conn, plan.lines.map((line) => {
+        const row = itemRows.find((i) => i.id === line.orderItemId);
+        return { menu_item_id: row.menu_item_id, customizations: row.customizations, quantity: line.quantity };
+      })));
+    }
+
+    if (plan.kind === 'void') {
+      await conn.query('UPDATE customer_order SET total = GREATEST(total - ?, 0) WHERE id = ?', [plan.amount, orderId]);
+    } else {
+      await conn.query(
+        `UPDATE customer_order
+            SET refunded_total = refunded_total + ?, delivery_fee_refunded = delivery_fee_refunded OR ?
+          WHERE id = ?`,
+        [plan.amount, plan.deliveryFeeAmount > 0, orderId]
+      );
+    }
+
+    // Nothing left to make: stop the kitchen and take it off any route.
+    const cancels = plan.whole && order.status !== 'completed';
+    let routeResult = null;
+    if (cancels) {
+      await conn.query("UPDATE customer_order SET status = 'cancelled' WHERE id = ?", [orderId]);
+      if (order.status === 'out_for_delivery') {
+        await conn.query('UPDATE customer_order SET queue_position = NULL, eta_at = NULL WHERE id = ?', [orderId]);
+        routeResult = await recalculateDriverRoute(conn, order.driver_user_id, { force: true });
+      }
+    }
+
+    const remainingFood = cancels ? 0 : remainingFoodTotal(items);
+    const pointsReversed = await adjustLoyalty(conn, order, remainingFood, plan.amount);
+
+    const refundMethod = plan.kind === 'refund' ? body.refundMethod || order.payment_method || null : null;
+    const [adj] = await conn.query(
+      `INSERT INTO order_adjustment
+         (order_id, kind, amount, delivery_fee_amount, reason, refund_method, restocked,
+          points_reversed, cancelled_order, created_by_user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [orderId, plan.kind, plan.amount, plan.deliveryFeeAmount, plan.reason, refundMethod, restock,
+        pointsReversed, cancels, req.user.id]
+    );
+    for (const line of plan.lines) {
+      await conn.query(
+        'INSERT INTO order_adjustment_item (adjustment_id, order_item_id, quantity, amount) VALUES (?, ?, ?, ?)',
+        [adj.insertId, line.orderItemId, line.quantity, line.amount]
+      );
+    }
+    await conn.query(
+      `INSERT INTO audit_log (actor_user_id, action_type, entity_type, entity_id, payload)
+       VALUES (?, ?, 'customer_order', ?, ?)`,
+      [req.user.id, `order_${plan.kind}`, String(orderId), JSON.stringify({
+        adjustmentId: adj.insertId, amount: plan.amount, reason: plan.reason, lines: plan.lines, cancelled: cancels,
+      })]
+    );
+
+    await conn.commit();
+
+    if (crossesThreshold(stockChanges, thresholds)) await emitMenuChanged();
+    if (cancels) await emitOrderStatusUpdated(orderId, 'cancelled', order.customer_user_id);
+    if (routeResult) await emitRoutePublishes(routeResult.publishes);
+    const updated = await loadStaffOrder(pool, orderId);
+    await emitOrderAdjusted(updated);
+    const adjustment = updated.adjustments.find((a) => a.id === adj.insertId) || null;
+    res.status(201).json({ adjustment, order: updated });
   } catch (err) {
     await conn.rollback();
     console.error(err);

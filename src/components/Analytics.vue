@@ -13,6 +13,7 @@ import {
   Tooltip,
 } from 'chart.js';
 import { usePosStore } from '../store/usePosStore';
+import { netTotal, netQuantity } from '../../shared/orderAdjustments.js';
 
 ChartJS.register(ArcElement, BarElement, CategoryScale, Legend, LineElement, LinearScale, PointElement, Tooltip);
 
@@ -44,25 +45,48 @@ onMounted(() => {
 });
 
 // ── Data computeds ───────────────────────────────────────────────
-const filteredOrders = computed(() => {
+const cutoff = computed(() => {
   const now = new Date();
-  const cutoff = new Date();
+  const date = new Date();
+  if (timeRange.value === 'week') date.setDate(now.getDate() - 7);
+  if (timeRange.value === 'month') date.setMonth(now.getMonth() - 1);
+  if (timeRange.value === 'year') date.setFullYear(now.getFullYear() - 1);
+  return date;
+});
 
-  if (timeRange.value === 'week') cutoff.setDate(now.getDate() - 7);
-  if (timeRange.value === 'month') cutoff.setMonth(now.getMonth() - 1);
-  if (timeRange.value === 'year') cutoff.setFullYear(now.getFullYear() - 1);
+const filteredOrders = computed(() =>
+  state.orders.filter(
+    (order) => order.status !== 'cancelled' && new Date(order.createdAt) >= cutoff.value
+  )
+);
 
-  return state.orders.filter(
-    (order) => order.status !== 'cancelled' && new Date(order.createdAt) >= cutoff
-  );
+// Voids and refunds made in the range, including ones that cancelled an order.
+const adjustments = computed(() =>
+  state.orders
+    .flatMap((order) => (order.adjustments || []).map((a) => ({ ...a, orderNumber: order.orderNumber })))
+    .filter((a) => new Date(a.createdAt) >= cutoff.value)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+);
+
+const adjustmentStats = computed(() => {
+  const sum = (kind) => adjustments.value.filter((a) => a.kind === kind).reduce((s, a) => s + a.amount, 0);
+  const count = (kind) => adjustments.value.filter((a) => a.kind === kind).length;
+  return {
+    refunds: sum('refund'),
+    refundCount: count('refund'),
+    voids: sum('void'),
+    voidCount: count('void'),
+    recent: adjustments.value.slice(0, 8),
+  };
 });
 
 const stats = computed(() => {
-  const totalRevenue = filteredOrders.value.reduce((sum, order) => sum + order.total, 0);
+  // Revenue is what the store kept: refunds come off.
+  const totalRevenue = filteredOrders.value.reduce((sum, order) => sum + netTotal(order), 0);
   const totalCost = filteredOrders.value.reduce((sum, order) => {
     const orderCost = order.items.reduce((lineSum, item) => {
       const menuItem = state.menuItems.find((menu) => menu.id === item.menuItemId);
-      return lineSum + (menuItem?.cost || 0) * item.quantity;
+      return lineSum + (menuItem?.cost || 0) * netQuantity(item);
     }, 0);
     return sum + orderCost;
   }, 0);
@@ -86,11 +110,13 @@ const topSellingItems = computed(() => {
 
   filteredOrders.value.forEach((order) => {
     order.items.forEach((item) => {
+      const sold = netQuantity(item);
+      if (!sold) return;
       const existing = map.get(item.menuItemId) || { name: item.name, quantity: 0, revenue: 0 };
       map.set(item.menuItemId, {
         name: item.name,
-        quantity: existing.quantity + item.quantity,
-        revenue: existing.revenue + item.price * item.quantity,
+        quantity: existing.quantity + sold,
+        revenue: existing.revenue + item.price * sold,
       });
     });
   });
@@ -115,7 +141,7 @@ const revenueTrend = computed(() => {
 
     const current = buckets.get(key) || { revenue: 0, orders: 0 };
     buckets.set(key, {
-      revenue: current.revenue + order.total,
+      revenue: current.revenue + netTotal(order),
       orders: current.orders + 1,
     });
   });
@@ -136,7 +162,7 @@ const categorySales = computed(() => {
     order.items.forEach((item) => {
       const menuItem = state.menuItems.find((menu) => menu.id === item.menuItemId);
       const category = menuItem?.category || 'Other';
-      map.set(category, (map.get(category) || 0) + item.price * item.quantity);
+      map.set(category, (map.get(category) || 0) + item.price * netQuantity(item));
     });
   });
 
@@ -276,6 +302,27 @@ const barOptions = computed(() => ({
       <div class="bg-surface rounded-xl border border-line p-4"><p class="text-sm text-ink-muted">Profit</p><p class="text-2xl font-bold text-primary">${{ stats.profit.toFixed(2) }}</p><p class="text-xs text-ink-muted">{{ stats.profitMargin.toFixed(1) }}% margin</p></div>
       <div class="bg-surface rounded-xl border border-line p-4"><p class="text-sm text-ink-muted">Avg Order Value</p><p class="text-2xl font-bold">${{ stats.avgOrderValue.toFixed(2) }}</p></div>
       <div class="bg-surface rounded-xl border border-line p-4"><p class="text-sm text-ink-muted">Completion Rate</p><p class="text-2xl font-bold">{{ stats.totalOrders ? ((stats.completedOrders / stats.totalOrders) * 100).toFixed(1) : 0 }}%</p></div>
+    </div>
+
+    <div class="bg-surface rounded-xl border border-line p-4">
+      <div class="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+        <h2 class="font-semibold">Refunds and voids</h2>
+        <p class="text-sm text-ink-muted">
+          Refunded <span class="font-semibold text-ink">${{ adjustmentStats.refunds.toFixed(2) }}</span> on {{ adjustmentStats.refundCount }}
+          · Voided <span class="font-semibold text-ink">${{ adjustmentStats.voids.toFixed(2) }}</span> on {{ adjustmentStats.voidCount }}
+        </p>
+      </div>
+      <ul v-if="adjustmentStats.recent.length" class="space-y-1">
+        <li v-for="a in adjustmentStats.recent" :key="a.id" class="text-sm flex flex-wrap justify-between gap-2 bg-surface-sunken px-2 py-1 rounded-md">
+          <span>
+            <span class="font-semibold">#{{ a.orderNumber }}</span>
+            {{ a.kind === 'void' ? 'Void' : 'Refund' }} · {{ a.reason }}
+            <span class="text-ink-muted">· {{ a.createdByName || 'staff' }}, {{ new Date(a.createdAt).toLocaleDateString() }}</span>
+          </span>
+          <span class="font-semibold">${{ a.amount.toFixed(2) }}</span>
+        </li>
+      </ul>
+      <p v-else class="text-ink-muted text-sm">No refunds or voids in this period.</p>
     </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">

@@ -1,5 +1,6 @@
 <script setup>
 import { ref, reactive, inject, computed, watch, onMounted, onUnmounted } from 'vue';
+import { remainingQuantity } from '../../../shared/orderAdjustments.js';
 import { useAuthStore } from '../../store/useAuthStore.js';
 import { subscribeCustomer } from '../../lib/realtime.js';
 import { queueMessage, formatEta } from '../../lib/delivery.js';
@@ -134,9 +135,13 @@ function formatTimestamp(ts) {
   }
 }
 
-function itemsSummary(items = []) {
+// Voided and refunded units are left off.
+function itemsSummary(allItems = []) {
+  const items = allItems
+    .map((i) => ({ ...i, left: remainingQuantity(i) }))
+    .filter((i) => i.left > 0);
   if (!items.length) return '';
-  const parts = items.slice(0, 3).map((i) => `${i.name} ×${i.quantity}`);
+  const parts = items.slice(0, 3).map((i) => `${i.name} ×${i.left}`);
   const extra = items.length - 3;
   return extra > 0 ? `${parts.join(', ')} +${extra} more` : parts.join(', ');
 }
@@ -280,6 +285,7 @@ onUnmounted(() => {
         <div class="order-tracker__meta">
           <span class="order-tracker__total">${{ Number(order.total).toFixed(2) }}</span>
           <span v-if="order.deliveryFee > 0" class="order-tracker__time">incl. ${{ Number(order.deliveryFee).toFixed(2) }} delivery</span>
+          <span v-if="order.refundedTotal > 0" class="order-tracker__time">${{ Number(order.refundedTotal).toFixed(2) }} refunded</span>
           <span class="order-tracker__sep" aria-hidden="true">·</span>
           <span class="order-tracker__time">{{ formatTimestamp(order.createdAt) }}</span>
         </div>

@@ -3,9 +3,23 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { usePosStore } from '../store/usePosStore';
 import { subscribeOrders } from '../lib/realtime.js';
 import { useToast } from '../lib/useToast.js';
+import { remainingQuantity } from '../../shared/orderAdjustments.js';
 
-const { state, updateOrderStatus, updateOrderDriver, fetchDrivers } = usePosStore();
+const { state, updateOrderStatus: saveStatus, updateOrderDriver, fetchDrivers, applyOrderUpdate } = usePosStore();
 const toast = useToast();
+
+// Shows the server's reason when a change is refused (e.g. cancelling a paid order).
+async function updateOrderStatus(orderId, status) {
+  const ok = await saveStatus(orderId, status);
+  if (!ok) toast.error(state.orderError || 'That change did not go through');
+}
+
+// Lines still to make: voided and refunded units are left off.
+function kitchenLines(order) {
+  return order.items
+    .map((item) => ({ ...item, left: remainingQuantity(item) }))
+    .filter((item) => item.left > 0);
+}
 
 const activeOrders = computed(() =>
   state.orders
@@ -114,6 +128,7 @@ onMounted(async () => {
       loadDrivers();
     },
     driverRouteUpdated: () => loadDrivers(),
+    orderAdjusted: (order) => applyOrderUpdate(order),
   });
 });
 
@@ -163,9 +178,9 @@ onUnmounted(() => {
         </div>
 
         <div class="space-y-1 mb-3">
-          <div v-for="(item, idx) in order.items" :key="idx" class="text-sm flex justify-between bg-surface-sunken px-2 py-1 rounded-md">
+          <div v-for="(item, idx) in kitchenLines(order)" :key="idx" class="text-sm flex justify-between bg-surface-sunken px-2 py-1 rounded-md">
             <span>{{ item.name }}</span>
-            <span>x{{ item.quantity }}</span>
+            <span>x{{ item.left }}</span>
           </div>
         </div>
 

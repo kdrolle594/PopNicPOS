@@ -15,6 +15,11 @@ export function canChangeStatus(user, order, next) {
     return fail(409, 'Cancelled orders cannot be reactivated');
   }
 
+  // Paid orders come off through a refund, so the money is accounted for.
+  if (next === 'cancelled' && order.status !== 'cancelled' && order.paid) {
+    return fail(409, 'This order is paid. A manager can refund it from the POS log');
+  }
+
   if (user.role === 'customer') {
     if (order.customerUserId !== user.id) return fail(403, "Cannot modify another customer's order");
     if (next !== 'cancelled') return fail(403, 'Customers can only cancel orders');
