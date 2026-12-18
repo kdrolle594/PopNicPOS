@@ -12,8 +12,12 @@ import UiBadge from './ui/UiBadge.vue';
 import UiChip from './ui/UiChip.vue';
 import UiEmptyState from './ui/UiEmptyState.vue';
 import ItemCustomizeSheet from './storefront/ItemCustomizeSheet.vue';
+import OrderAdjustSheet from './OrderAdjustSheet.vue';
+import { ADJUSTMENT_ROLES, remainingQuantity } from '../../shared/orderAdjustments.js';
 
-const { state, addOrder, payOrder, applyPayment, updateLoyaltyCustomer, getTier, refreshMenu } = usePosStore();
+const {
+  state, addOrder, payOrder, applyPayment, applyOrderUpdate, adjustOrder, updateLoyaltyCustomer, getTier, refreshMenu,
+} = usePosStore();
 const auth = useAuthStore();
 const toast = useToast();
 
@@ -243,6 +247,56 @@ const todaysOrders = computed(() =>
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
 );
 
+// Typing an order number finds it on any day, so older orders can be refunded.
+const logSearch = ref('');
+const logOrders = computed(() => {
+  const q = logSearch.value.trim().replace(/^#/, '');
+  if (!q) return todaysOrders.value;
+  return state.orders
+    .filter((o) => String(o.orderNumber).startsWith(q))
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .slice(0, 50);
+});
+
+// ── Voids and refunds (managers and admins) ──────────────────────────────────
+const canAdjust = computed(() => ADJUSTMENT_ROLES.has(auth.state.role));
+const adjustingOrderId = ref(null);
+const adjustingOrder = computed(() => state.orders.find((o) => o.id === adjustingOrderId.value) || null);
+const savingAdjustment = ref(false);
+
+function hasItemsLeft(order) {
+  return order.items.some((i) => i.id != null && remainingQuantity(i) > 0);
+}
+function canVoid(order) {
+  return canAdjust.value && !order.paidAt && order.status !== 'cancelled' && hasItemsLeft(order);
+}
+function canRefund(order) {
+  if (!canAdjust.value || !order.paidAt || order.status === 'cancelled') return false;
+  return hasItemsLeft(order) || (order.deliveryFee > 0 && !order.deliveryFeeRefunded);
+}
+
+async function saveAdjustment(payload) {
+  const order = adjustingOrder.value;
+  if (!order || savingAdjustment.value) return;
+  savingAdjustment.value = true;
+  const result = await adjustOrder(order.id, payload);
+  savingAdjustment.value = false;
+  if (!result) {
+    toast.error(state.orderError || `Order #${order.orderNumber} was not changed. Try again.`);
+    return;
+  }
+  adjustingOrderId.value = null;
+  const { adjustment } = result;
+  const verb = adjustment.kind === 'void' ? 'Voided' : 'Refunded';
+  toast.success(`${verb} $${adjustment.amount.toFixed(2)} on order #${order.orderNumber}${adjustment.cancelledOrder ? '. The order is cancelled' : ''}.`);
+}
+
+function adjustmentLabel(a) {
+  const verb = a.kind === 'void' ? 'Voided' : 'Refunded';
+  const how = a.kind === 'refund' && a.refundMethod ? ` by ${methodLabel(a.refundMethod).toLowerCase()}` : '';
+  return `${verb} $${a.amount.toFixed(2)}${how} · ${a.reason} · ${a.createdByName || 'staff'} ${formatTime(a.createdAt)}`;
+}
+
 function formatTime(value) {
   if (!value) return '';
   return new Date(value).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -278,6 +332,7 @@ onMounted(async () => {
         if (!state.orders.some((o) => o.id === order.id)) state.orders = [...state.orders, order];
       },
       orderPaid: (payment) => applyPayment(payment),
+      orderAdjusted: (order) => applyOrderUpdate(order),
       orderStatusUpdated: ({ orderId, status }) => {
         state.orders = state.orders.map((o) => (o.id === orderId ? { ...o, status } : o));
       },
@@ -472,6 +527,7 @@ onUnmounted(() => {
               <option v-for="m in PAYMENT_METHODS" :key="m.id" :value="m.id">{{ m.label }}</option>
             </select>
             <UiButton variant="primary" :loading="payingId === o.id" @click="takePayment(o)">Take payment</UiButton>
+            <UiButton v-if="canVoid(o)" variant="ghost" @click="adjustingOrderId = o.id">Void items</UiButton>
           </div>
         </li>
       </ul>
@@ -479,7 +535,17 @@ onUnmounted(() => {
 
     <!-- Log -->
     <section v-else class="c-card c-card--flush" aria-label="Today's orders">
-      <UiEmptyState v-if="!todaysOrders.length" icon="receipt" title="No orders yet today" />
+      <div class="log-search">
+        <input
+          v-model="logSearch" class="c-input c-input--sm" inputmode="numeric"
+          placeholder="Find an order by number, any day" aria-label="Find an order by number"
+        />
+      </div>
+      <UiEmptyState
+        v-if="!logOrders.length"
+        icon="receipt"
+        :title="logSearch ? `No order number starts with ${logSearch}` : 'No orders yet today'"
+      />
       <div v-else class="c-table-wrap">
         <table class="c-table">
           <thead>
@@ -490,11 +556,16 @@ onUnmounted(() => {
               <th scope="col">Method</th>
               <th scope="col">Status</th>
               <th scope="col" class="t-right">Total</th>
+              <th v-if="canAdjust" scope="col"><span class="sr-only">Void or refund</span></th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="o in todaysOrders" :key="o.id">
-              <td><span class="c-strong">#{{ o.orderNumber }}</span> <span class="c-muted">{{ formatTime(o.createdAt) }}</span></td>
+            <tr v-for="o in logOrders" :key="o.id">
+              <td>
+                <span class="c-strong">#{{ o.orderNumber }}</span>
+                <span class="c-muted"> {{ isToday(o.createdAt) ? formatTime(o.createdAt) : new Date(o.createdAt).toLocaleDateString() }}</span>
+                <p v-for="a in o.adjustments || []" :key="a.id" class="log-adj c-caption c-muted">{{ adjustmentLabel(a) }}</p>
+              </td>
               <td>{{ o.createdByName || 'Online customer' }}</td>
               <td>
                 <template v-if="o.paidAt">{{ o.paidByName || '—' }} <span class="c-muted">{{ formatTime(o.paidAt) }}</span></template>
@@ -503,12 +574,27 @@ onUnmounted(() => {
               </td>
               <td>{{ o.paidAt ? methodLabel(o.paymentMethod) : '—' }}</td>
               <td class="t-cap">{{ o.status.replace(/_/g, ' ') }}</td>
-              <td class="t-right c-num">${{ o.total.toFixed(2) }}</td>
+              <td class="t-right c-num">
+                ${{ o.total.toFixed(2) }}
+                <span v-if="o.refundedTotal > 0" class="log-refund c-caption">−${{ o.refundedTotal.toFixed(2) }} refunded</span>
+              </td>
+              <td v-if="canAdjust" class="t-right">
+                <button v-if="canRefund(o)" class="c-link c-link--danger" type="button" @click="adjustingOrderId = o.id">Refund</button>
+                <button v-else-if="canVoid(o)" class="c-link c-link--danger" type="button" @click="adjustingOrderId = o.id">Void</button>
+              </td>
             </tr>
           </tbody>
         </table>
       </div>
     </section>
+
+    <OrderAdjustSheet
+      :open="adjustingOrder != null"
+      :order="adjustingOrder"
+      :saving="savingAdjustment"
+      @close="adjustingOrderId = null"
+      @confirm="saveAdjustment"
+    />
 
     <ItemCustomizeSheet
       :open="sheetItemId != null"
@@ -670,5 +756,12 @@ onUnmounted(() => {
 .c-tab--active .pos-count { background: var(--primary-ink); color: var(--primary-text); }
 
 .t-right { text-align: right; }
+.log-search { padding: var(--space-3); border-bottom: 1px solid var(--line); max-width: 360px; }
+.log-adj { margin: 2px 0 0; max-width: 360px; }
+.log-refund { display: block; color: var(--danger); }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .t-cap { text-transform: capitalize; }
 </style>
