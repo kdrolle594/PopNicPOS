@@ -93,7 +93,10 @@ Realtime (`server/realtime.js` + `server/routes/realtime.js`, client in `src/lib
 - `orders` channel (staff and drivers): `newOrder`, `orderPaid`, `orderStatusUpdated`, `orderDriverAssigned`, `driverRouteUpdated`, `orderAdjusted`
 - `customer:{userId}` channel (that customer only): `orderStatusUpdated`, `orderDriverAssigned`, `deliveryUpdate`. `deliveryUpdate` is built only by `buildPublishes` in `server/lib/driverRoute.js`; `orderStatusUpdated` and `orderDriverAssigned` come from the emit helpers in `server/realtime.js`. None of them ever contains another customer's data
 - `menu` channel: the server publishes an empty `menuChanged` after menu/option/inventory edits and when an order or cancellation moves stock across an availability threshold; clients refetch `GET /api/menu-items`.
-- `GET /api/realtime/token` works for guests (subscribe-only on `menu`); customers get `menu` + their own `customer:{id}`; staff and drivers get `menu` + `orders`.
+- `GET /api/realtime/token` works for guests (subscribe-only on `menu`); customers get `menu` + their own `customer:{id}`; cashiers, managers and admins get `menu` + `orders`; kitchen staff get `orders:kitchen` and drivers `orders:drivers` (channel names in `shared/realtimeChannels.js`). Kitchen and driver copies leave out customer details those roles don't need (`server/lib/orderVisibility.js`), and `GET /api/orders` filters the same way: kitchen sees open orders only, drivers see ready deliveries plus their own stops.
+- `loadUser` refuses accounts with `app_user.is_active = false` (403).
+- `/api/customers/:id` PUT and DELETE only touch `user_type = 'customer'` rows; staff accounts are managed through `/api/users` (admin only). Hand-set loyalty points are logged to `audit_log` (`loyalty_points_set`).
+- Customer-placed orders: at most 30 units and 2 open unpaid orders per account (`server/lib/orderLimits.js`); text fields on every order are length-capped there too.
 
 ### Data model note
 

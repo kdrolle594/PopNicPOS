@@ -1,5 +1,6 @@
 import * as Ably from 'ably';
 import { useAuthStore } from '../store/useAuthStore.js';
+import { ordersChannelFor, ORDERS_CHANNEL } from '../../shared/realtimeChannels.js';
 
 let realtimeClient = null;
 let clientPromise = null;
@@ -47,9 +48,11 @@ async function subscribeChannel(name, handlers) {
   };
 }
 
-// Staff and drivers: every order event plus driverRouteUpdated.
+// Staff and drivers: order events plus driverRouteUpdated, on the channel for
+// their role (kitchen staff and drivers get trimmed copies).
 export function subscribeOrders(handlers) {
-  return subscribeChannel('orders', handlers);
+  const role = useAuthStore().state.role;
+  return subscribeChannel(ordersChannelFor(role) || ORDERS_CHANNEL, handlers);
 }
 
 // Customers: only their own orders (orderStatusUpdated, orderDriverAssigned, deliveryUpdate).

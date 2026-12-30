@@ -7,6 +7,7 @@ yarn-error.log*
 
 database/*
 !database/schema.sql
+!database/migrations/
 guidelines/
 
 promote-admin.js

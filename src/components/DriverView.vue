@@ -160,6 +160,12 @@ onMounted(async () => {
   unsubscribe = await subscribeOrders({
     newOrder: (order) => { orders.value = [...orders.value, order]; },
     orderStatusUpdated: ({ orderId, status }) => {
+      // Drivers only load deliveries that are waiting or theirs, so an order
+      // that just became ready may be new to this list: fetch it.
+      if (status === 'ready' && !orders.value.some((o) => o.id === orderId)) {
+        loadOrders();
+        return;
+      }
       orders.value = orders.value.map((o) => (o.id === orderId ? { ...o, status } : o));
     },
     orderDriverAssigned: ({ orderId, driverUserId, driverName, driverPhone }) => {

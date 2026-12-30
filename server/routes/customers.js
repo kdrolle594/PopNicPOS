@@ -4,6 +4,33 @@ import { getTier } from '../../shared/loyalty.js';
 
 const router = Router();
 
+const NAME_MAX = 100;
+const PHONE_MAX = 30;
+const EMAIL_MAX = 255;
+
+// Shared checks for the staff-edited loyalty fields.
+function invalidContact({ name, phone, email }) {
+  if (!name || typeof name !== 'string' || !name.trim()) return 'name is required';
+  if (name.length > NAME_MAX) return `name must be at most ${NAME_MAX} characters`;
+  if (phone != null && phone !== '' && (typeof phone !== 'string' || phone.length > PHONE_MAX)) return 'Invalid phone';
+  if (email != null && email !== '' && (typeof email !== 'string' || email.length > EMAIL_MAX)) return 'Invalid email';
+  return null;
+}
+
+function parseId(raw) {
+  const id = Number(raw);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+// Staff can set loyalty points by hand at the POS; keep a record of every change.
+async function logPointsChange(conn, actorUserId, customerUserId, before, after) {
+  await conn.query(
+    `INSERT INTO audit_log (actor_user_id, action_type, entity_type, entity_id, payload)
+     VALUES (?, 'loyalty_points_set', 'customer_profile', ?, ?)`,
+    [actorUserId, String(customerUserId), JSON.stringify({ before, after })]
+  );
+}
+
 // Recent orders that earned or spent points, newest first. Points count once
 // the order is completed (pending ones show as not yet credited).
 async function pointsHistory(userId) {
@@ -154,10 +181,11 @@ router.post('/', async (req, res) => {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const { name, phone, email, points, totalSpent, ordersCount, joinedDate } = req.body;
-    if (!name || typeof name !== 'string' || !name.trim()) {
+    const { name, phone, email, points, totalSpent, ordersCount, joinedDate } = req.body || {};
+    const invalid = invalidContact({ name, phone, email });
+    if (invalid) {
       await conn.rollback();
-      return res.status(400).json({ error: 'name is required' });
+      return res.status(400).json({ error: invalid });
     }
     if ([points, totalSpent, ordersCount].some((v) => v != null && (!isFinite(Number(v)) || Number(v) < 0))) {
       await conn.rollback();
@@ -171,7 +199,7 @@ router.post('/', async (req, res) => {
     const [userResult] = await conn.query(
       `INSERT INTO app_user (auth_uid, user_type, display_name, phone, email)
        VALUES (?, 'customer', ?, ?, ?)`,
-      [authUid, name, phone, email || null]
+      [authUid, name, phone || null, email || null]
     );
     const userId = userResult.insertId;
 
@@ -180,6 +208,10 @@ router.post('/', async (req, res) => {
        VALUES (?, ?, ?, ?, ?, ?)`,
       [userId, points || 0, tier, totalSpent || 0, ordersCount || 0, joinedAt]
     );
+
+    if (Number(points) > 0) {
+      await logPointsChange(conn, req.user.id, userId, 0, Number(points));
+    }
 
     await conn.commit();
 
@@ -197,6 +229,9 @@ router.post('/', async (req, res) => {
     });
   } catch (err) {
     await conn.rollback();
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'Another account already uses that email' });
+    }
     console.error(err);
     res.status(500).json({ error: 'Internal server error' });
   } finally {
@@ -205,14 +240,18 @@ router.post('/', async (req, res) => {
 });
 
 // PUT /api/customers/:id — update loyalty customer
+// Only customer accounts: staff rows are managed through /api/users (admin only).
 router.put('/:id', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (id == null) return res.status(400).json({ error: 'Invalid customer id' });
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const { name, phone, email, points, totalSpent, ordersCount, lastVisit } = req.body;
-    if (!name || typeof name !== 'string' || !name.trim()) {
+    const { name, phone, email, points, totalSpent, ordersCount, lastVisit } = req.body || {};
+    const invalid = invalidContact({ name, phone, email });
+    if (invalid) {
       await conn.rollback();
-      return res.status(400).json({ error: 'name is required' });
+      return res.status(400).json({ error: invalid });
     }
     if ([points, totalSpent, ordersCount].some((v) => v != null && (!isFinite(Number(v)) || Number(v) < 0))) {
       await conn.rollback();
@@ -220,24 +259,39 @@ router.put('/:id', async (req, res) => {
     }
     const tier = getTier(points || 0);
 
-    await conn.query('UPDATE app_user SET display_name=?, phone=?, email=? WHERE id=?', [
-      name,
-      phone,
-      email || null,
-      req.params.id,
-    ]);
+    const [[current]] = await conn.query(
+      `SELECT cp.loyalty_points
+         FROM app_user u
+         JOIN customer_profile cp ON cp.user_id = u.id
+        WHERE u.id = ? AND u.user_type = 'customer'
+        FOR UPDATE`,
+      [id]
+    );
+    if (!current) {
+      await conn.rollback();
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    await conn.query(
+      "UPDATE app_user SET display_name=?, phone=?, email=? WHERE id=? AND user_type = 'customer'",
+      [name, phone || null, email || null, id]
+    );
 
     await conn.query(
       `UPDATE customer_profile
        SET loyalty_points=?, loyalty_tier=?, total_spent=?, orders_count=?, last_visit=?
        WHERE user_id=?`,
-      [points || 0, tier, totalSpent || 0, ordersCount || 0, lastVisit || null, req.params.id]
+      [points || 0, tier, totalSpent || 0, ordersCount || 0, lastVisit || null, id]
     );
+
+    const before = Number(current.loyalty_points) || 0;
+    const after = Number(points) || 0;
+    if (before !== after) await logPointsChange(conn, req.user.id, id, before, after);
 
     await conn.commit();
 
     res.json({
-      id: Number(req.params.id),
+      id,
       name,
       phone,
       email: email || null,
@@ -249,6 +303,9 @@ router.put('/:id', async (req, res) => {
     });
   } catch (err) {
     await conn.rollback();
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'Another account already uses that email' });
+    }
     console.error(err);
     res.status(500).json({ error: 'Internal server error' });
   } finally {
@@ -256,10 +313,16 @@ router.put('/:id', async (req, res) => {
   }
 });
 
-// DELETE /api/customers/:id — cascades to customer_profile
+// DELETE /api/customers/:id — cascades to customer_profile. Customer accounts only.
 router.delete('/:id', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (id == null) return res.status(400).json({ error: 'Invalid customer id' });
   try {
-    await pool.query('DELETE FROM app_user WHERE id = ?', [req.params.id]);
+    const [result] = await pool.query(
+      "DELETE FROM app_user WHERE id = ? AND user_type = 'customer'",
+      [id]
+    );
+    if (result.affectedRows === 0) return res.status(404).json({ error: 'Customer not found' });
     res.json({ ok: true });
   } catch (err) {
     console.error(err);

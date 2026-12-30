@@ -21,6 +21,8 @@ import { loadStoreSettings } from '../lib/storeSettings.js';
 // Restaurant time zone for menu and online ordering hours. Servers usually run in UTC.
 const RESTAURANT_TZ = process.env.RESTAURANT_TZ || DEFAULT_RESTAURANT_TZ;
 import { creditLoyalty } from '../lib/loyalty.js';
+import { orderFilterFor, shapeOrderFor } from '../lib/orderVisibility.js';
+import { orderTextError, itemTextError, customerLimitError } from '../lib/orderLimits.js';
 import { quoteDelivery } from '../lib/deliveryPricing.js';
 import { loadAdjustments, restockLines, adjustLoyalty } from '../lib/orderAdjust.js';
 import {
@@ -123,6 +125,8 @@ async function loadStaffOrder(db, orderId) {
 router.get('/', async (req, res) => {
   try {
     const isCustomer = req.user?.role === 'customer';
+    // Kitchen staff and drivers see only the orders their screens need.
+    const filter = isCustomer ? null : orderFilterFor(req.user);
     const [orders] = isCustomer
       ? await pool.query(
           'SELECT * FROM customer_order WHERE customer_user_id = ? ORDER BY created_at DESC',
@@ -135,7 +139,9 @@ router.get('/', async (req, res) => {
              FROM customer_order o
              LEFT JOIN app_user cb ON cb.id = o.created_by_user_id
              LEFT JOIN app_user pb ON pb.id = o.paid_by_user_id
-            ORDER BY o.created_at DESC`
+            ${filter ? `WHERE ${filter.where}` : ''}
+            ORDER BY o.created_at DESC`,
+          filter ? filter.params : []
         );
 
     let items = [];
@@ -163,11 +169,11 @@ router.get('/', async (req, res) => {
     }
 
     const adjustments = isCustomer ? new Map() : await loadAdjustments(pool, orders.map((o) => o.id));
-    const result = orders.map((order) => toOrderJson(order, items.filter((i) => i.order_id === order.id), {
+    const result = orders.map((order) => shapeOrderFor(toOrderJson(order, items.filter((i) => i.order_id === order.id), {
       isCustomer,
       totalStops: order.driver_user_id != null ? stopCounts.get(order.driver_user_id) ?? null : null,
       adjustments: adjustments.get(order.id) || [],
-    }));
+    }), req.user?.role, req.user?.id));
 
     res.json(result);
   } catch (err) {
@@ -244,11 +250,17 @@ router.post('/', async (req, res) => {
       pointsRedeemed,
       paid,
       items,
-    } = req.body;
+    } = req.body || {};
 
     if (!Array.isArray(items) || items.length === 0) {
       await conn.rollback();
       return res.status(400).json({ error: 'items must be a non-empty array' });
+    }
+
+    const textError = orderTextError(req.body);
+    if (textError) {
+      await conn.rollback();
+      return res.status(400).json({ error: textError });
     }
 
     if (orderType != null && !VALID_ORDER_TYPES.has(orderType)) {
@@ -297,11 +309,35 @@ router.post('/', async (req, res) => {
         await conn.rollback();
         return res.status(400).json({ error: 'Each item requires a name' });
       }
+      const lineError = itemTextError(item);
+      if (lineError) {
+        await conn.rollback();
+        return res.status(400).json({ error: lineError });
+      }
       // Point-paid lines skip the cash total; only trusted staff (POS terminal)
       // may mark them — a customer could otherwise order everything for free.
       if (item.paidWithPoints && !isStaff) {
         await conn.rollback();
         return res.status(403).json({ error: 'Point redemption requires a staff role' });
+      }
+    }
+
+    // Customers: cap the size of an online order and how many unpaid ones they
+    // can have open. Their app_user row is locked first so two orders sent at
+    // once can't both pass the count.
+    if (!isStaff) {
+      await conn.query('SELECT id FROM app_user WHERE id = ? FOR UPDATE', [req.user.id]);
+      const [[open]] = await conn.query(
+        `SELECT COUNT(*) AS n FROM customer_order
+          WHERE customer_user_id = ? AND paid_at IS NULL
+            AND status NOT IN ('completed', 'cancelled')`,
+        [req.user.id]
+      );
+      const units = items.reduce((n, i) => n + i.quantity, 0);
+      const limit = customerLimitError({ units, openUnpaid: Number(open.n) });
+      if (limit) {
+        await conn.rollback();
+        return res.status(limit.code).json({ error: limit.error, ...(limit.errorCode ? { code: limit.errorCode } : {}) });
       }
     }
 
