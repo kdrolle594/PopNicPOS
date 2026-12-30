@@ -483,7 +483,7 @@ onUnmounted(() => {
           <li v-if="!currentOrder.length" class="c-small c-muted pos-lines__empty">Tap a menu item to add it.</li>
         </ul>
 
-        <textarea v-model="notes" rows="2" class="c-textarea" placeholder="Order notes" aria-label="Order notes" />
+        <textarea v-model="notes" rows="2" maxlength="500" class="c-textarea" placeholder="Order notes" aria-label="Order notes" />
 
         <dl class="pos-totals">
           <div><dt>Subtotal</dt><dd class="c-num">${{ total.toFixed(2) }}</dd></div>

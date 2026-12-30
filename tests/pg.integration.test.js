@@ -64,9 +64,15 @@ describe.skipIf(!url)('API on Postgres', () => {
     users.manager = await staff('manager');
     users.driver = await staff('driver');
     users.admin = await staff('admin');
-    const c = uniq();
-    users.customer = { sub: `test|cust-${c}`, email: `cust-${c}@test.local`, email_verified: true };
+    users.customer = newCustomer();
   });
+
+  // Customers may have only a couple of unpaid orders open, so tests that
+  // place more orders use a fresh customer.
+  function newCustomer() {
+    const c = uniq();
+    return { sub: `test|cust-${c}`, email: `cust-${c}@test.local`, email_verified: true };
+  }
 
   afterAll(async () => {
     vi.useRealTimers();
@@ -223,7 +229,7 @@ describe.skipIf(!url)('API on Postgres', () => {
     } finally {
       await call(users.manager, 'PUT', '/api/store-status', { onlineOrderingEnabled: true });
     }
-    expect((await call(users.customer, 'POST', '/api/orders', { orderType: 'pickup', items: line })).status).toBe(201);
+    expect((await call(newCustomer(), 'POST', '/api/orders', { orderType: 'pickup', items: line })).status).toBe(201);
   });
 
   it('manages users, inventory, menu items and option groups', async () => {
@@ -361,8 +367,9 @@ describe.skipIf(!url)('API on Postgres', () => {
     });
 
     it('keeps a completed order completed and takes back the points on what was refunded', async () => {
+      const customer = newCustomer();
       // 4 plates earn floor(4 * price / 10) points once completed.
-      const placed = await call(users.customer, 'POST', '/api/orders', {
+      const placed = await call(customer, 'POST', '/api/orders', {
         orderType: 'pickup',
         items: [{ menuItemId: plate.id, name: 'Grill Chicken Plate', quantity: 4, choiceIds: [] }],
       });
@@ -371,7 +378,7 @@ describe.skipIf(!url)('API on Postgres', () => {
       for (const status of ['preparing', 'ready', 'completed']) {
         expect((await call(users.manager, 'PUT', `/api/orders/${id}/status`, { status })).status).toBe(200);
       }
-      const before = (await call(users.customer, 'GET', '/api/customers/me')).body;
+      const before = (await call(customer, 'GET', '/api/customers/me')).body;
 
       const line = lineOf(placed.body);
       const res = await adjust(users.manager, id, {
@@ -383,13 +390,110 @@ describe.skipIf(!url)('API on Postgres', () => {
       expect(res.body.order.pointsEarned).toBe(keptPoints);
       expect(res.body.adjustment.pointsReversed).toBe(placed.body.pointsEarned - keptPoints);
 
-      const after = (await call(users.customer, 'GET', '/api/customers/me')).body;
+      const after = (await call(customer, 'GET', '/api/customers/me')).body;
       expect(after.points).toBe(before.points - (placed.body.pointsEarned - keptPoints));
 
       // Customers see the refund total but not the reasons.
-      const mine = (await call(users.customer, 'GET', '/api/orders')).body.find((o) => o.id === id);
+      const mine = (await call(customer, 'GET', '/api/orders')).body.find((o) => o.id === id);
       expect(mine.refundedTotal).toBeCloseTo(line.price * 2);
       expect(mine.adjustments).toBeUndefined();
+    });
+  });
+
+  describe('security limits', () => {
+    const plateLine = async (quantity = 1) => {
+      const menu = (await call(null, 'GET', '/api/menu-items')).body;
+      const plate = menu.find((m) => m.name === 'Grill Chicken Plate');
+      return [{ menuItemId: plate.id, name: 'Grill Chicken Plate', quantity, choiceIds: [] }];
+    };
+
+    it('keeps cashiers and managers to customer accounts', async () => {
+      // A staff invite nobody has signed in to yet.
+      const [invite] = await pool.query(
+        "INSERT INTO app_user (auth_uid, user_type, display_name, email) VALUES (NULL, 'employee', 'New Admin', ?)",
+        [`invite-${uniq()}@test.local`]
+      );
+      await pool.query("INSERT INTO employee_profile (user_id, role) VALUES (?, 'admin')", [invite.insertId]);
+
+      const takeover = await call(users.cashierA, 'PUT', `/api/customers/${invite.insertId}`, {
+        name: 'Mine now', email: `cashier-${uniq()}@test.local`, points: 0,
+      });
+      expect(takeover.status).toBe(404);
+      const [[row]] = await pool.query('SELECT email, display_name FROM app_user WHERE id = ?', [invite.insertId]);
+      expect(row.display_name).toBe('New Admin');
+
+      const del = await call(users.manager, 'DELETE', `/api/customers/${users.admin.id}`);
+      expect(del.status).toBe(404);
+      const [[admin]] = await pool.query('SELECT id FROM app_user WHERE id = ?', [users.admin.id]);
+      expect(admin).toBeTruthy();
+    });
+
+    it('logs hand-set loyalty points', async () => {
+      const created = await call(users.cashierA, 'POST', '/api/customers', { name: 'Walk In', phone: '242-555-0199' });
+      expect(created.status).toBe(201);
+      const upd = await call(users.cashierA, 'PUT', `/api/customers/${created.body.id}`, { name: 'Walk In', points: 40 });
+      expect(upd.status).toBe(200);
+      const [logs] = await pool.query(
+        "SELECT actor_user_id, payload FROM audit_log WHERE action_type = 'loyalty_points_set' AND entity_id = ?",
+        [String(created.body.id)]
+      );
+      expect(logs).toHaveLength(1);
+      expect(logs[0].actor_user_id).toBe(users.cashierA.id);
+      expect(logs[0].payload).toEqual({ before: 0, after: 40 });
+    });
+
+    it('locks out switched-off accounts', async () => {
+      const cook = await staff('kitchen');
+      expect((await call({ sub: cook.sub }, 'GET', '/api/auth/me')).status).toBe(200);
+      await pool.query('UPDATE app_user SET is_active = FALSE WHERE id = ?', [cook.id]);
+      const res = await call({ sub: cook.sub }, 'GET', '/api/orders');
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain('switched off');
+    });
+
+    it('caps online orders per customer', async () => {
+      const customer = newCustomer();
+      const line = await plateLine();
+      expect((await call(customer, 'POST', '/api/orders', { orderType: 'pickup', items: await plateLine(31) })).status).toBe(400);
+      expect((await call(customer, 'POST', '/api/orders', { orderType: 'pickup', items: line })).status).toBe(201);
+      expect((await call(customer, 'POST', '/api/orders', { orderType: 'pickup', items: line })).status).toBe(201);
+      const third = await call(customer, 'POST', '/api/orders', { orderType: 'pickup', items: line });
+      expect(third.status).toBe(409);
+      expect(third.body.code).toBe('TOO_MANY_OPEN_ORDERS');
+      const long = await call(newCustomer(), 'POST', '/api/orders', { orderType: 'pickup', notes: 'x'.repeat(501), items: line });
+      expect(long.status).toBe(400);
+    });
+
+    it('shows kitchen staff and drivers only what they need', async () => {
+      const customer = newCustomer();
+      const placed = await call(customer, 'POST', '/api/orders', {
+        orderType: 'delivery', deliveryLat: 40.71, deliveryLng: -74.0, customerPhone: '242-555-0123',
+        deliveryAddress: 'Blue door', items: await plateLine(),
+      });
+      expect(placed.status).toBe(201);
+      for (const status of ['preparing', 'ready']) {
+        expect((await call(users.manager, 'PUT', `/api/orders/${placed.body.id}/status`, { status })).status).toBe(200);
+      }
+
+      const cook = await staff('kitchen');
+      const kitchen = (await call({ sub: cook.sub }, 'GET', '/api/orders')).body;
+      expect(kitchen.every((o) => ['pending', 'preparing', 'ready', 'out_for_delivery'].includes(o.status))).toBe(true);
+      const kOrder = kitchen.find((o) => o.id === placed.body.id);
+      expect(kOrder.customerPhone).toBeUndefined();
+      expect(kOrder.deliveryLat).toBeUndefined();
+
+      const driver = await staff('driver');
+      const waiting = (await call({ sub: driver.sub }, 'GET', '/api/orders')).body;
+      expect(waiting.every((o) => o.orderType === 'delivery')).toBe(true);
+      const dOrder = waiting.find((o) => o.id === placed.body.id);
+      expect(dOrder.deliveryLat).toBeCloseTo(40.71);
+      expect(dOrder.customerPhone).toBeUndefined();
+      expect(waiting.some((o) => o.status === 'pending')).toBe(false);
+
+      expect((await call({ sub: driver.sub }, 'PUT', `/api/orders/${placed.body.id}/driver`, {})).status).toBe(200);
+      const mine = (await call({ sub: driver.sub }, 'GET', '/api/orders')).body.find((o) => o.id === placed.body.id);
+      expect(mine.customerPhone).toBe('242-555-0123');
+      expect(mine.createdByUserId).toBeUndefined();
     });
   });
 });

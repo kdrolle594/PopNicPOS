@@ -315,6 +315,7 @@ onMounted(async () => {
               class="co-input"
               :class="{ 'co-input--invalid': invalid }"
               type="tel"
+              maxlength="30"
               autocomplete="tel"
               placeholder="+1 (555) 000-0000"
               :aria-describedby="describedBy"
@@ -384,6 +385,7 @@ onMounted(async () => {
               v-model="notes"
               class="co-textarea"
               rows="3"
+              maxlength="500"
               placeholder="e.g. No onions, leave at door…"
               :aria-describedby="describedBy"
             />

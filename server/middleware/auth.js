@@ -31,7 +31,7 @@ async function promotePreRegisteredEmployee(userId, email) {
       `SELECT u.id, u.display_name, u.phone, ep.role
        FROM app_user u
        JOIN employee_profile ep ON ep.user_id = u.id
-       WHERE u.email = ? AND u.auth_uid IS NULL AND u.id <> ?
+       WHERE u.email = ? AND u.auth_uid IS NULL AND u.is_active = TRUE AND u.id <> ?
        ORDER BY u.id
        LIMIT 1
        FOR UPDATE`,
@@ -75,6 +75,10 @@ async function promotePreRegisteredEmployee(userId, email) {
   }
 }
 
+// Switched-off accounts (app_user.is_active = false) keep their row and history
+// but can no longer use the API.
+const INACTIVE = { error: 'This account is switched off. Ask an admin to turn it back on.' };
+
 export async function loadUser(req, res, next) {
   const payload = req.auth?.payload || {};
   const sub   = payload.sub;
@@ -93,7 +97,7 @@ export async function loadUser(req, res, next) {
   try {
     // 1. Look up by auth_uid
     const [rows] = await pool.query(
-      `SELECT u.id, u.user_type, u.display_name, u.email, u.phone,
+      `SELECT u.id, u.user_type, u.display_name, u.email, u.phone, u.is_active,
               ep.role
        FROM app_user u
        LEFT JOIN employee_profile ep ON ep.user_id = u.id
@@ -103,6 +107,7 @@ export async function loadUser(req, res, next) {
 
     if (rows.length > 0) {
       const u = rows[0];
+      if (u.is_active === false) return res.status(403).json(INACTIVE);
 
       // A user who signed in BEFORE an admin pre-registered them was auto-created
       // as a customer (step 3). Because auth_uid matching happens first, they would
@@ -137,7 +142,7 @@ export async function loadUser(req, res, next) {
     // 2. auth_uid not found — check for email match (pre-registered employee)
     if (email) {
       const [preRows] = await pool.query(
-        `SELECT u.id, u.user_type, u.display_name, u.email, u.phone,
+        `SELECT u.id, u.user_type, u.display_name, u.email, u.phone, u.is_active,
                 ep.role
          FROM app_user u
          LEFT JOIN employee_profile ep ON ep.user_id = u.id
@@ -147,6 +152,7 @@ export async function loadUser(req, res, next) {
 
       if (preRows.length > 0) {
         const u = preRows[0];
+        if (u.is_active === false) return res.status(403).json(INACTIVE);
         if (emailVerified !== true) {
           return res.status(403).json({
             error: 'This email is registered to a staff account. Verify your email address, then sign in again.',
@@ -209,7 +215,7 @@ export async function loadUser(req, res, next) {
       // hits the UNIQUE(auth_uid) key — recover by reading the winner's row.
       if (err.code === 'ER_DUP_ENTRY') {
         const [retryRows] = await pool.query(
-          `SELECT u.id, u.user_type, u.display_name, u.email, u.phone, ep.role
+          `SELECT u.id, u.user_type, u.display_name, u.email, u.phone, u.is_active, ep.role
            FROM app_user u
            LEFT JOIN employee_profile ep ON ep.user_id = u.id
            WHERE u.auth_uid = ?`,
@@ -217,6 +223,7 @@ export async function loadUser(req, res, next) {
         );
         if (retryRows.length > 0) {
           const u = retryRows[0];
+          if (u.is_active === false) return res.status(403).json(INACTIVE);
           req.user = {
             id:       u.id,
             userType: u.user_type,
