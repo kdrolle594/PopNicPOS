@@ -8,6 +8,7 @@ import UiCard from '../ui/UiCard.vue';
 import UiButton from '../ui/UiButton.vue';
 import UiSkeleton from '../ui/UiSkeleton.vue';
 import UiEmptyState from '../ui/UiEmptyState.vue';
+import { useToast } from '../../lib/useToast.js';
 
 const pos = usePosStore();
 const auth = useAuthStore();
@@ -25,6 +26,29 @@ async function load() {
   loading.value = false;
 }
 onMounted(load);
+
+// A code from the counter joins the points a cashier recorded into this account.
+const toast = useToast();
+const linkInput = ref('');
+const linkError = ref('');
+const linking = ref(false);
+
+async function joinCounterAccount() {
+  if (!linkInput.value.trim()) return;
+  linking.value = true;
+  linkError.value = '';
+  try {
+    const result = await pos.linkCounterAccount(linkInput.value);
+    profile.value = result.profile;
+    linkInput.value = '';
+    const pts = result.linked?.pointsAdded ?? 0;
+    toast.success(pts > 0 ? `Done. ${pts} points from the counter are now in your account.` : 'Done. Your counter account is now part of this one.');
+  } catch (err) {
+    linkError.value = err.message || 'That code didn\'t work.';
+  } finally {
+    linking.value = false;
+  }
+}
 
 const progress = computed(() => tierProgress(profile.value?.points ?? 0));
 const percent = computed(() => Math.round(progress.value.progress * 100));
@@ -99,6 +123,29 @@ function formatDate(value) {
       <p class="rewards__rule">
         You earn 1 point for every ${{ DOLLARS_PER_POINT }} you spend. Points are added when your order is complete.
       </p>
+
+      <UiCard class="rewards__link">
+        <form class="rewards__link-form" @submit.prevent="joinCounterAccount">
+          <label class="rewards__link-label" for="rewards-link-code">Got a code from the counter?</label>
+          <p class="rewards__link-help">Enter it to add the points from your counter account to this one.</p>
+          <div class="rewards__link-row">
+            <input
+              id="rewards-link-code"
+              v-model="linkInput"
+              class="rewards__link-input"
+              autocomplete="off"
+              autocapitalize="characters"
+              spellcheck="false"
+              maxlength="12"
+              placeholder="ABCD-2345"
+              :aria-invalid="linkError ? 'true' : undefined"
+              :aria-describedby="linkError ? 'rewards-link-error' : undefined"
+            />
+            <UiButton type="submit" size="sm" :loading="linking" :disabled="!linkInput.trim()">Add points</UiButton>
+          </div>
+          <p v-if="linkError" id="rewards-link-error" class="rewards__link-error" role="alert">{{ linkError }}</p>
+        </form>
+      </UiCard>
 
       <h3 class="rewards__subheading">Points history</h3>
       <UiEmptyState
@@ -260,6 +307,25 @@ function formatDate(value) {
 .rewards__plus    { color: var(--positive-text); }
 .rewards__pending { color: var(--ink-muted); font-weight: var(--weight-medium); }
 .rewards__minus   { color: var(--danger); }
+
+.rewards__link-form { display: flex; flex-direction: column; gap: var(--space-2); }
+.rewards__link-label { font-weight: var(--weight-semibold); color: var(--ink); }
+.rewards__link-help { margin: 0; font-size: var(--text-small); color: var(--ink-muted); }
+.rewards__link-row { display: flex; gap: var(--space-2); align-items: center; }
+.rewards__link-input {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.rewards__link-input:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.rewards__link-error { margin: 0; font-size: var(--text-small); color: var(--danger); }
 
 .rewards__account {
   margin: var(--space-2) 0 0;

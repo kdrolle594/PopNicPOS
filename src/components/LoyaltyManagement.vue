@@ -2,7 +2,7 @@
 import { computed, reactive, ref } from 'vue';
 import { usePosStore } from '../store/usePosStore';
 
-const { state, addLoyaltyCustomer, updateLoyaltyCustomer, deleteLoyaltyCustomer, getTier } = usePosStore();
+const { state, addLoyaltyCustomer, updateLoyaltyCustomer, deleteLoyaltyCustomer, getTier, createLinkCode } = usePosStore();
 
 const searchTerm = ref('');
 const modalOpen = ref(false);
@@ -21,8 +21,8 @@ const filteredCustomers = computed(() =>
   state.loyaltyCustomers.filter((customer) => {
     const query = searchTerm.value.toLowerCase();
     return (
-      customer.name.toLowerCase().includes(query) ||
-      customer.phone.includes(searchTerm.value) ||
+      (customer.name || '').toLowerCase().includes(query) ||
+      (customer.phone || '').includes(searchTerm.value) ||
       customer.email?.toLowerCase().includes(query)
     );
   })
@@ -95,6 +95,54 @@ async function saveCustomer() {
   modalOpen.value = false;
 }
 
+// Link code: joins a counter-only customer to the online account they sign
+// up for. Shown once; making a new one cancels the old one.
+const linkCode = ref(null);
+const linkError = ref('');
+const linkBusy = ref(false);
+
+async function openLinkCode(customer) {
+  linkError.value = '';
+  linkCode.value = { name: customer.name, code: '', expiresAt: '' };
+  linkBusy.value = true;
+  try {
+    const result = await createLinkCode(customer.id);
+    linkCode.value = { name: customer.name, code: result.code, expiresAt: result.expiresAt };
+  } catch (err) {
+    linkError.value = err.message || 'Could not make a code. Try again.';
+  } finally {
+    linkBusy.value = false;
+  }
+}
+
+function formatExpiry(value) {
+  if (!value) return '';
+  return new Date(value).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function escapeHtml(text) {
+  return String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// Prints a small slip the customer can take home.
+function printLinkCode() {
+  const info = linkCode.value;
+  if (!info?.code) return;
+  const w = window.open('', '_blank', 'width=420,height=360');
+  if (!w) return;
+  w.document.write(`<!doctype html><title>Rewards link code</title>
+<body style="font-family: sans-serif; text-align: center; padding: 24px">
+<h2 style="margin: 0 0 8px">PopNic Rewards</h2>
+<p style="margin: 0 0 16px">${escapeHtml(info.name)}</p>
+<p style="font-size: 32px; font-weight: bold; letter-spacing: 4px; margin: 0 0 16px">${escapeHtml(info.code)}</p>
+<p style="margin: 0 0 8px">Sign in on our ordering site, open Rewards, and enter this code to keep your points.</p>
+<p style="margin: 0; font-size: 12px">Use by ${escapeHtml(formatExpiry(info.expiresAt))}. Works once.</p>
+</body>`);
+  w.document.close();
+  w.focus();
+  w.print();
+}
+
 async function removeCustomer(customer) {
   if (!confirm(`Delete "${customer.name}"?`)) return;
   await deleteLoyaltyCustomer(customer.id);
@@ -140,7 +188,10 @@ async function removeCustomer(customer) {
               <td colspan="8" class="p-4 text-center text-ink-muted">No customers found.</td>
             </tr>
             <tr v-for="customer in filteredCustomers" :key="customer.id" class="border-t">
-              <td class="p-3 font-medium">{{ customer.name || '-' }}</td>
+              <td class="p-3 font-medium">
+                {{ customer.name || '-' }}
+                <span v-if="customer.online === false" class="block text-xs font-normal text-ink-muted">Counter only</span>
+              </td>
               <td class="p-3">{{ customer.phone || '-' }}</td>
               <td class="p-3">{{ customer.email || '-' }}</td>
               <td class="p-3">{{ customer.points ?? 0 }}</td>
@@ -150,6 +201,12 @@ async function removeCustomer(customer) {
               <td class="p-3">
                 <div class="flex gap-2">
                   <button class="c-btn c-btn--secondary c-btn--sm" @click="openEdit(customer)">Edit</button>
+                  <button
+                    v-if="customer.online === false"
+                    class="c-btn c-btn--secondary c-btn--sm"
+                    title="A one-time code that joins this customer to their online account"
+                    @click="openLinkCode(customer)"
+                  >Link code</button>
                   <button class="c-btn c-btn--danger c-btn--sm" @click="removeCustomer(customer)">Delete</button>
                 </div>
               </td>
@@ -175,6 +232,10 @@ async function removeCustomer(customer) {
         <div>
           <label class="block text-sm font-medium mb-1">Email</label>
           <input v-model="form.email" class="c-input" placeholder="Enter email" />
+          <p class="text-xs text-ink-muted mt-1">
+            With an email, this account joins their online one when they sign up with the same email.
+            No email? Use Link code after saving.
+          </p>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -197,6 +258,25 @@ async function removeCustomer(customer) {
         <div class="flex justify-end gap-2 pt-2">
           <button class="c-btn c-btn--secondary" @click="modalOpen = false">Cancel</button>
           <button class="c-btn c-btn--primary" @click="saveCustomer">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="linkCode" class="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+      <div class="bg-surface rounded-xl border w-full max-w-sm p-4 space-y-3 text-center" role="dialog" aria-label="Link code">
+        <h2 class="font-semibold text-lg">Link code for {{ linkCode.name }}</h2>
+        <p v-if="linkBusy" class="text-ink-muted">Making a code…</p>
+        <p v-else-if="linkError" class="text-danger">{{ linkError }}</p>
+        <template v-else>
+          <p class="text-3xl font-bold tracking-widest">{{ linkCode.code }}</p>
+          <p class="text-sm text-ink-muted">
+            The customer signs in on the ordering site, opens Rewards, and enters this code.
+            It works once, until {{ formatExpiry(linkCode.expiresAt) }}.
+          </p>
+        </template>
+        <div class="flex justify-center gap-2 pt-2">
+          <button v-if="linkCode.code" class="c-btn c-btn--secondary" @click="printLinkCode">Print</button>
+          <button class="c-btn c-btn--primary" @click="linkCode = null">Done</button>
         </div>
       </div>
     </div>
