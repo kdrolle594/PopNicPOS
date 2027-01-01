@@ -496,4 +496,98 @@ describe.skipIf(!url)('API on Postgres', () => {
       expect(mine.createdByUserId).toBeUndefined();
     });
   });
+
+  describe('joining counter and online accounts', () => {
+    const counterCustomer = (extra = {}) =>
+      call(users.cashierA, 'POST', '/api/customers', { name: 'Counter Cust', phone: '242-555-0111', points: 60, ordersCount: 2, totalSpent: 55, ...extra });
+
+    it('joins a verified email sign-in to the counter account', async () => {
+      const email = `walkin-${uniq()}@test.local`;
+      const created = await counterCustomer({ email });
+      expect(created.status).toBe(201);
+      expect(created.body.online).toBe(false);
+
+      const person = { sub: `test|walkin-${uniq()}`, email, email_verified: false };
+      const unverified = await call(person, 'GET', '/api/auth/me');
+      expect(unverified.status).toBe(403);
+      expect(unverified.body.code).toBe('VERIFY_EMAIL_TO_LINK');
+
+      person.email_verified = true;
+      const me = await call(person, 'GET', '/api/auth/me');
+      expect(me.status).toBe(200);
+      expect(me.body).toMatchObject({ id: created.body.id, role: 'customer' });
+      const profile = await call(person, 'GET', '/api/customers/me');
+      expect(profile.body).toMatchObject({ points: 60, ordersCount: 2 });
+
+      // A second login with the same email can't take it over.
+      const other = await call({ sub: `test|other-${uniq()}`, email, email_verified: true }, 'GET', '/api/auth/me');
+      expect(other.status).toBe(409);
+      const [[row]] = await pool.query('SELECT auth_uid FROM app_user WHERE id = ?', [created.body.id]);
+      expect(row.auth_uid).toBe(person.sub);
+
+      const list = await call(users.cashierA, 'GET', '/api/customers');
+      expect(list.body.find((c) => c.id === created.body.id).online).toBe(true);
+      const code = await call(users.cashierA, 'POST', `/api/customers/${created.body.id}/link-code`);
+      expect(code.status).toBe(409);
+    });
+
+    it('joins a phone-only counter account with a one-time code', async () => {
+      const created = await counterCustomer();
+      const online = newCustomer();
+      const me = await call(online, 'GET', '/api/auth/me');
+      await pool.query('UPDATE customer_profile SET loyalty_points = 200, orders_count = 1, total_spent = 30 WHERE user_id = ?', [me.body.id]);
+      // A counter order on the counter account moves over.
+      const [order] = await pool.query(
+        "INSERT INTO customer_order (customer_user_id, order_type, status, total) VALUES (?, 'pickup', 'completed', 10)",
+        [created.body.id]
+      );
+
+      expect((await call(online, 'POST', `/api/customers/${created.body.id}/link-code`)).status).toBe(403);
+      const first = await call(users.cashierA, 'POST', `/api/customers/${created.body.id}/link-code`);
+      expect(first.status).toBe(201);
+      expect(first.body.code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+      const second = await call(users.cashierA, 'POST', `/api/customers/${created.body.id}/link-code`);
+      // A new code cancels the earlier one.
+      expect((await call(online, 'POST', '/api/customers/me/link', { code: first.body.code })).status).toBe(400);
+
+      expect((await call(users.cashierA, 'POST', '/api/customers/me/link', { code: second.body.code })).status).toBe(403);
+
+      const linked = await call(online, 'POST', '/api/customers/me/link', { code: second.body.code.toLowerCase() });
+      expect(linked.status).toBe(200);
+      expect(linked.body.linked.pointsAdded).toBe(60);
+      expect(linked.body.profile).toMatchObject({ id: me.body.id, points: 260, tier: 'silver', ordersCount: 3, totalSpent: 85, phone: '242-555-0111' });
+
+      const [gone] = await pool.query('SELECT id FROM app_user WHERE id = ?', [created.body.id]);
+      expect(gone).toHaveLength(0);
+      const [[moved]] = await pool.query('SELECT customer_user_id FROM customer_order WHERE id = ?', [order.insertId]);
+      expect(moved.customer_user_id).toBe(me.body.id);
+      const [logs] = await pool.query(
+        "SELECT payload FROM audit_log WHERE action_type = 'loyalty_account_linked' AND entity_id = ?",
+        [String(me.body.id)]
+      );
+      expect(logs[0].payload).toMatchObject({ method: 'code', counterUserId: created.body.id, pointsAdded: 60 });
+
+      // Single use.
+      expect((await call(online, 'POST', '/api/customers/me/link', { code: second.body.code })).status).toBe(400);
+    });
+
+    it('rejects expired codes and pauses after too many wrong ones', async () => {
+      const created = await counterCustomer();
+      const code = await call(users.cashierA, 'POST', `/api/customers/${created.body.id}/link-code`);
+      await pool.query("UPDATE customer_link_code SET expires_at = now() - interval '1 minute' WHERE customer_user_id = ?", [created.body.id]);
+      const online = newCustomer();
+      expect((await call(online, 'POST', '/api/customers/me/link', { code: code.body.code })).status).toBe(400);
+      expect((await call(online, 'POST', '/api/customers/me/link', { code: 'nope' })).status).toBe(400);
+
+      const fresh = await call(users.cashierA, 'POST', `/api/customers/${created.body.id}/link-code`);
+      for (let i = 0; i < 4; i++) {
+        expect((await call(online, 'POST', '/api/customers/me/link', { code: 'ZZZZ-ZZZZ' })).status).toBe(400);
+      }
+      // Five wrong codes in the last hour: even the right one waits.
+      const paused = await call(online, 'POST', '/api/customers/me/link', { code: fresh.body.code });
+      expect(paused.status).toBe(429);
+      const [[still]] = await pool.query('SELECT id FROM app_user WHERE id = ?', [created.body.id]);
+      expect(still).toBeTruthy();
+    });
+  });
 });

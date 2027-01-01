@@ -54,7 +54,13 @@ export function useAuthStore() {
       const res = await fetch(`${base}/api/auth/me`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) {
+        // Show the server's sentence (e.g. "verify your email"), not raw JSON.
+        const text = await res.text();
+        let message = text;
+        try { message = JSON.parse(text).error || text; } catch { /* plain text */ }
+        throw new Error(message);
+      }
       const user = await res.json();
       state.appUser = user;
       state.role = user.role;

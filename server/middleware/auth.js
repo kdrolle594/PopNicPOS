@@ -1,5 +1,6 @@
 import { auth } from 'express-oauth2-jwt-bearer';
 import pool from '../db.js';
+import { COUNTER_UID_PREFIX } from '../lib/accountLink.js';
 
 // ── JWT signature / audience / issuer check (Auth0) ───────────────────────────
 export const jwtCheck = auth({
@@ -14,6 +15,7 @@ export const jwtCheck = auth({
 // Behaviour:
 //   sub found in DB         → attach req.user, continue
 //   sub not found + email matches a pre-registered employee → link auth_uid, continue
+//   sub not found + verified email matches a counter loyalty account → link auth_uid, continue
 //   sub not found + no email match → auto-create as customer
 // Moves a pre-registered employee_profile (auth_uid IS NULL, matched by email)
 // onto an existing app_user row that was auto-created as a customer, then removes
@@ -177,6 +179,54 @@ export async function loadUser(req, res, next) {
         };
         return next();
       }
+
+      // 2b. A loyalty account a cashier added at the counter with this email.
+      // Put this sign-in on it, so points and history carry over. Verified
+      // email only: otherwise anyone could sign up with a customer's address
+      // and take their points.
+      const [counterRows] = await pool.query(
+        `SELECT u.id, u.auth_uid, u.display_name, u.email, u.phone, u.is_active
+           FROM app_user u
+          WHERE u.email = ?
+            AND u.user_type = 'customer'
+            AND starts_with(u.auth_uid, ?)
+            AND NOT EXISTS (SELECT 1 FROM employee_profile ep WHERE ep.user_id = u.id)`,
+        [email, COUNTER_UID_PREFIX]
+      );
+
+      if (counterRows.length > 0) {
+        const u = counterRows[0];
+        if (u.is_active === false) return res.status(403).json(INACTIVE);
+        if (emailVerified !== true) {
+          return res.status(403).json({
+            error: 'This email has a rewards account from the counter. Verify your email address, then sign in again to join it.',
+            code: 'VERIFY_EMAIL_TO_LINK',
+          });
+        }
+        // Compare-and-set on the old placeholder so two logins can't both claim it.
+        const [linkResult] = await pool.query(
+          'UPDATE app_user SET auth_uid = ? WHERE id = ? AND auth_uid = ?',
+          [sub, u.id, u.auth_uid]
+        );
+        if (linkResult.affectedRows === 0) {
+          return res.status(409).json({ error: 'Account link conflict — sign in again.' });
+        }
+        // The link already stands; a failed log line shouldn't fail the sign-in.
+        await pool.query(
+          `INSERT INTO audit_log (actor_user_id, action_type, entity_type, entity_id, payload)
+           VALUES (?, 'loyalty_account_linked', 'app_user', ?, ?)`,
+          [u.id, String(u.id), JSON.stringify({ method: 'email' })]
+        ).catch((err) => console.error('audit log for email link failed:', err));
+        req.user = {
+          id:       u.id,
+          userType: 'customer',
+          name:     u.display_name,
+          email:    u.email,
+          phone:    u.phone || null,
+          role:     'customer',
+        };
+        return next();
+      }
     }
 
     // 3. Completely new user — auto-create as customer.
@@ -234,6 +284,10 @@ export async function loadUser(req, res, next) {
           };
           return next();
         }
+        // Another login already holds this email (app_user.email is unique).
+        return res.status(409).json({
+          error: 'This email is already used by another sign-in. Sign in the way you did before.',
+        });
       }
       throw err;
     } finally {

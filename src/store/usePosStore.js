@@ -391,6 +391,18 @@ export function usePosStore() {
     }
   }
 
+  // A one-time code that lets a counter-only customer join their online
+  // account. Throws with the server's message so the screen can show it.
+  async function createLinkCode(customerId) {
+    return api(`/customers/${customerId}/link-code`, { method: 'POST' });
+  }
+
+  // The signed-in customer enters the code from the counter. Returns
+  // { linked, profile }; throws with the server's message.
+  async function linkCounterAccount(code) {
+    return api('/customers/me/link', { method: 'POST', body: { code } });
+  }
+
   async function fetchMe() {
     try {
       return await api('/customers/me');
@@ -432,6 +444,8 @@ export function usePosStore() {
     updateLoyaltyCustomer,
     deleteLoyaltyCustomer,
     fetchMe,
+    createLinkCode,
+    linkCounterAccount,
     payOrder,
     applyPayment,
     applyOrderUpdate,

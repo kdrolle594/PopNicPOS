@@ -79,7 +79,9 @@ app.use('/api/inventory-items', jwtCheck, loadUser, requireRole('manager', 'admi
 
 app.use('/api/customers', jwtCheck, loadUser);
 app.use('/api/customers', (req, res, next) => {
-  if (req.path === '/me') return next();
+  // Any signed-in user reaches their own profile; /me/link checks for a
+  // customer account itself.
+  if (req.path === '/me' || req.path === '/me/link') return next();
   // Cashiers need the loyalty customer list + point updates at the POS;
   // destructive deletes stay manager+.
   if (req.method === 'DELETE') return requireRole('manager', 'admin')(req, res, next);
